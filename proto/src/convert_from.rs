@@ -358,6 +358,9 @@ pub fn create_reward(reward: proto::Reward) -> CreateResult<Reward> {
             proto::RewardType::Rent => Some(RewardType::Rent),
             proto::RewardType::Staking => Some(RewardType::Staking),
             proto::RewardType::Voting => Some(RewardType::Voting),
+            // No equivalent in solana-reward-info; represented as absent rather
+            // than failing the whole block.
+            proto::RewardType::DeactivatedStake => None,
         },
         commission: if reward.commission.is_empty() {
             None

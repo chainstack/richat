@@ -48,6 +48,7 @@ pub fn create_status_transaction(tx: &StatusVersionedTransaction) -> proto::Tran
                 instructions: create_status_instructions(&message.instructions),
                 versioned: false,
                 address_table_lookups: vec![],
+                config: None,
             },
             StatusVersionedMessage::V0(message) => proto::Message {
                 header: Some(create_status_header(&message.header)),
@@ -56,6 +57,7 @@ pub fn create_status_transaction(tx: &StatusVersionedTransaction) -> proto::Tran
                 instructions: create_status_instructions(&message.instructions),
                 versioned: true,
                 address_table_lookups: create_status_lookups(&message.address_table_lookups),
+                config: None,
             },
         }),
     }
@@ -70,6 +72,7 @@ pub fn create_message(message: &VersionedMessage) -> proto::Message {
             instructions: create_instructions(&message.instructions),
             versioned: false,
             address_table_lookups: vec![],
+            config: None,
         },
         VersionedMessage::V0(message) => proto::Message {
             header: Some(create_header(&message.header)),
@@ -78,6 +81,7 @@ pub fn create_message(message: &VersionedMessage) -> proto::Message {
             instructions: create_instructions(&message.instructions),
             versioned: true,
             address_table_lookups: create_lookups(&message.address_table_lookups),
+            config: None,
         },
         VersionedMessage::V1(_) => unimplemented!("V1 transaction messages are not supported"),
     }
