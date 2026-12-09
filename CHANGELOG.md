@@ -12,6 +12,8 @@ The minor version will be incremented upon a breaking change and the patch versi
 
 ### Fixes
 
+- richat: bump `yellowstone-grpc-proto` to 12.7.0 so the v1 transaction `Message.config` field (SIMD-0385) survives the `prost` parser. On 12.3.0 the field did not exist in the schema, so decode-then-re-encode dropped it and every v1 transaction reached subscribers looking like v0
+
 ### Features
 
 - richat: support `SubscribeDeshred` — aggregate pre-execution deshred transactions from several upstream nodes with first-seen dedup and serve them over the Geyser API ([#214](https://github.com/lamports-dev/richat/issues/214))
