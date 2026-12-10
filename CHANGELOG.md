@@ -13,11 +13,13 @@ The minor version will be incremented upon a breaking change and the patch versi
 ### Fixes
 
 - richat: bump `yellowstone-grpc-proto` to 12.7.0 so the v1 transaction `Message.config` field (SIMD-0385) survives the `prost` parser. On 12.3.0 the field did not exist in the schema, so decode-then-re-encode dropped it and every v1 transaction reached subscribers looking like v0
+- richat: end a gRPC subscription once the writer has overwritten its ring position while its outbound queue is over `messages_len_max`. The gate that stops serving an over-queue client also skips `try_recv`, the only source of `RecvError::Lagged` on `ReceiverSync`, so such a client was never told it had lost data and kept its queue and its worker rotation slot until it resumed reading
 
 ### Features
 
 - richat: support `SubscribeDeshred` — aggregate pre-execution deshred transactions from several upstream nodes with first-seen dedup and serve them over the Geyser API ([#214](https://github.com/lamports-dev/richat/issues/214))
 - richat: add `grpc_subscribe_closed_total` (server-side subscription terminations by stream and reason), `source_connected` and `source_reconnects_total` — slow-consumer evictions and source drops were previously invisible to monitoring
+- richat: add `grpc_subscribe_backlogged_total`, a gauge of subscribers whose outbound queue is over `messages_len_max` and which the server has therefore stopped pulling messages for — that state had no server-side signal
 
 ### Breaking
 
