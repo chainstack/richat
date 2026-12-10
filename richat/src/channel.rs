@@ -842,6 +842,7 @@ impl SenderShared {
 
         // store new position for receivers
         self.shared.tail.store(self.tail, Ordering::Relaxed);
+        self.shared.head.store(self.head, Ordering::Relaxed);
 
         // update slot head info
         slots_lock
@@ -964,10 +965,29 @@ impl ReceiverSync {
 
         Ok(None)
     }
+
+    /// True when the writer has already discarded the message at `head`.
+    ///
+    /// `try_recv` reports the same condition as `RecvError::Lagged`, but it is only
+    /// reached while the subscriber is still being served. A subscriber parked behind
+    /// a full outbound queue stops calling `try_recv` entirely, so this is the only
+    /// way to notice that its position can no longer be served.
+    pub fn is_lagged(&self, commitment: CommitmentLevel, head: u64) -> bool {
+        let Some(shared) = (match commitment {
+            CommitmentLevel::Processed => Some(&self.shared_processed),
+            CommitmentLevel::Confirmed => self.shared_confirmed.as_ref(),
+            CommitmentLevel::Finalized => self.shared_finalized.as_ref(),
+        }) else {
+            return false;
+        };
+
+        head < shared.head.load(Ordering::Relaxed)
+    }
 }
 
 pub struct SharedChannel {
     tail: AtomicU64,
+    head: AtomicU64,
     mask: u64,
     buffer: Box<[Mutex<Item>]>,
     slots: Mutex<BTreeMap<Slot, SlotHead>>,
@@ -994,6 +1014,7 @@ impl SharedChannel {
 
         Self {
             tail: AtomicU64::new(max_messages as u64),
+            head: AtomicU64::new(max_messages as u64 + 1),
             mask: (max_messages - 1) as u64,
             buffer: buffer.into_boxed_slice(),
             slots: Mutex::default(),
@@ -1312,9 +1333,102 @@ impl ReplayInfo {
 #[cfg(test)]
 mod tests {
     use {
-        super::{optional_slot_gauge_value, update_storage_slot_metrics},
+        super::{
+            Arc, CommitmentLevel, MessageSlot, Ordering, ParsedMessage, ReceiverSync, RecvError,
+            SenderShared, SharedChannel, SlotStatus, optional_slot_gauge_value,
+            update_storage_slot_metrics,
+        },
         std::collections::BTreeMap,
     };
+
+    const RING: usize = 4;
+
+    fn slot_message(slot: u64) -> ParsedMessage {
+        ParsedMessage::Slot(Arc::new(MessageSlot::Prost {
+            slot,
+            parent: None,
+            status: SlotStatus::SlotProcessed,
+            dead_error: None,
+            created_at: Default::default(),
+            size: 1,
+        }))
+    }
+
+    fn receiver(shared: &Arc<SharedChannel>) -> ReceiverSync {
+        ReceiverSync {
+            shared_processed: Arc::clone(shared),
+            shared_confirmed: None,
+            shared_finalized: None,
+        }
+    }
+
+    #[test]
+    fn is_lagged_follows_the_writers_eviction_frontier() {
+        let shared = Arc::new(SharedChannel::new(RING, false));
+        let mut sender = SenderShared::new(&shared, RING, 1024);
+        let receiver = receiver(&shared);
+
+        // the position of the first message the writer stores
+        let head = shared.tail.load(Ordering::Relaxed) + 1;
+        for slot in 0..RING as u64 {
+            sender.push(slot, slot_message(slot), None);
+        }
+
+        assert!(!receiver.is_lagged(CommitmentLevel::Processed, head));
+        assert!(matches!(
+            receiver.try_recv(CommitmentLevel::Processed, head),
+            Ok(Some(_))
+        ));
+
+        // one more message overwrites the slot that head points at
+        sender.push(RING as u64, slot_message(RING as u64), None);
+
+        assert!(receiver.is_lagged(CommitmentLevel::Processed, head));
+        assert!(matches!(
+            receiver.try_recv(CommitmentLevel::Processed, head),
+            Err(RecvError::Lagged)
+        ));
+    }
+
+    // The reap uses is_lagged in place of try_recv when the outbound queue is
+    // full. The two must not disagree, or a client is dropped while its data is
+    // still there, or kept after its data is gone.
+    fn assert_is_lagged_matches_try_recv(max_bytes: usize) {
+        let shared = Arc::new(SharedChannel::new(RING, false));
+        let mut sender = SenderShared::new(&shared, RING, max_bytes);
+        let receiver = receiver(&shared);
+        let first = shared.tail.load(Ordering::Relaxed) + 1;
+
+        for slot in 0..(RING as u64 * 3) {
+            sender.push(slot, slot_message(slot), None);
+            for head in first..=shared.tail.load(Ordering::Relaxed) {
+                let lagged = receiver.is_lagged(CommitmentLevel::Processed, head);
+                match receiver.try_recv(CommitmentLevel::Processed, head) {
+                    Err(RecvError::Lagged) => {
+                        assert!(lagged, "try_recv lagged, is_lagged did not at {head}")
+                    }
+                    other => assert!(!lagged, "is_lagged at {head}, try_recv returned {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn is_lagged_agrees_with_try_recv_on_every_position() {
+        // Two writers evict for different reasons and only one leaves the slot
+        // readable: a ring wrap overwrites `pos`, while the byte budget clears
+        // `data` and leaves `pos` matching. Both must read as lagged.
+        assert_is_lagged_matches_try_recv(1024);
+        assert_is_lagged_matches_try_recv(2);
+    }
+
+    #[test]
+    fn is_lagged_is_false_when_the_commitment_has_no_channel() {
+        // No channel is not data loss: try_recv reports Closed there, and the
+        // worker ends the stream with its own error.
+        let shared = Arc::new(SharedChannel::new(RING, false));
+        assert!(!receiver(&shared).is_lagged(CommitmentLevel::Finalized, 0));
+    }
 
     #[test]
     fn storage_slot_metrics_report_empty_as_negative_one() {
