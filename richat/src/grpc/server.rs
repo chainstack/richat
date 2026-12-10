@@ -409,6 +409,34 @@ impl GrpcServer {
                     }
                 }
             }
+            let over_limit = messages_len > client.messages_len_max;
+
+            // A subscriber parked behind a full outbound queue stops calling
+            // `try_recv`, so `RecvError::Lagged` can never fire for it. It stays
+            // connected and silent until it reads again, which may be never. Once
+            // the writer has discarded its position the stream can no longer be
+            // served, so end it here with the error the served path would return.
+            if !errored
+                && messages_counter == 0
+                && over_limit
+                && receiver.is_lagged(state.commitment, head)
+            {
+                client.push_error("lagged", Status::data_loss("lagged"));
+                errored = true;
+            }
+
+            // Only count a client we are still willing to serve. One we have
+            // just ended is not waiting on us, and may never be visited again.
+            let backlogged = over_limit && !errored;
+            if state.backlogged != backlogged {
+                state.backlogged = backlogged;
+                if backlogged {
+                    state.metric_backlogged.increment(1.0);
+                } else {
+                    state.metric_backlogged.decrement(1.0);
+                }
+            }
+
             if messages_counter == 0 {
                 ticks_without_messages += 1;
             } else {
@@ -1042,6 +1070,10 @@ pub struct SubscribeClientState {
     pub head: IndexLocation,
     pub filter: Option<Filter>,
     metric_cpu_usage: Gauge,
+    metric_backlogged: Gauge,
+    /// True while the outbound queue is over `messages_len_max`, i.e. the
+    /// worker has stopped pulling new messages for this client.
+    backlogged: bool,
     /// Taken once, when the worker pushes the first data message to this
     /// client after a filter has been applied. Observes
     /// `grpc_subscribe_time_to_first_message_seconds`.
@@ -1057,6 +1089,9 @@ impl Drop for SubscribeClientState {
         );
         gauge!(metrics::GRPC_SUBSCRIBE_TOTAL, "x_subscription_id" => Arc::clone(&self.x_subscription_id))
             .decrement(1);
+        if self.backlogged {
+            self.metric_backlogged.decrement(1.0);
+        }
     }
 }
 
@@ -1075,6 +1110,11 @@ impl SubscribeClientState {
             "x_subscription_id" => Arc::clone(&x_subscription_id)
         );
 
+        let metric_backlogged = gauge!(
+            metrics::GRPC_SUBSCRIBE_BACKLOGGED_TOTAL,
+            "x_subscription_id" => Arc::clone(&x_subscription_id)
+        );
+
         Self {
             finished: false,
             id,
@@ -1083,6 +1123,8 @@ impl SubscribeClientState {
             head: IndexLocation::Unknown,
             filter: None,
             metric_cpu_usage,
+            metric_backlogged,
+            backlogged: false,
             ts_filter_set: None,
         }
     }
@@ -1288,6 +1330,24 @@ mod tests {
             rendered.contains(r#"x_subscription_id="test-sub""#),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn backlogged_gauge_is_released_when_the_client_goes_away() {
+        // A client that disconnects while parked behind a full queue must not
+        // leave the gauge raised, or the panel reads "stuck forever".
+        let rendered = render_after(|| {
+            let mut state = SubscribeClientState::new(1, Arc::from("test-sub"));
+            state.backlogged = true;
+            state.metric_backlogged.increment(1.0);
+            drop(state);
+        });
+
+        let line = rendered
+            .lines()
+            .find(|l| l.starts_with("grpc_subscribe_backlogged_total"))
+            .unwrap_or_else(|| panic!("gauge missing from render:\n{rendered}"));
+        assert!(line.ends_with(" 0"), "gauge not released: {line}");
     }
 
     #[test]
