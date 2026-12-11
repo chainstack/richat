@@ -14,6 +14,7 @@ The minor version will be incremented upon a breaking change and the patch versi
 
 - richat: bump `yellowstone-grpc-proto` to 12.7.0 so the v1 transaction `Message.config` field (SIMD-0385) survives the `prost` parser. On 12.3.0 the field did not exist in the schema, so decode-then-re-encode dropped it and every v1 transaction reached subscribers looking like v0
 - richat: end a gRPC subscription once the writer has overwritten its ring position while its outbound queue is over `messages_len_max`. The gate that stops serving an over-queue client also skips `try_recv`, the only source of `RecvError::Lagged` on `ReceiverSync`, so such a client was never told it had lost data and kept its queue and its worker rotation slot until it resumed reading
+- richat: restore `tokio::sync::mpsc` for the block meta worker's message and request channels. The worker reads both in one `tokio::select!`, which drops the future of every branch that does not complete, so the request receiver is cancelled on any iteration a message wins. `kanal` 0.1.1's `ReceiveFuture::drop` discards a value the sender has already handed over, so the request never reached the worker: the caller got `aborted("failed to wait response")` and `grpc_block_meta_queue_size` leaked by one, permanently. `GetSlot`, `GetBlockHeight`, `GetLatestBlockhash` and `IsBlockhashValid` are all served through this path
 
 ### Features
 
