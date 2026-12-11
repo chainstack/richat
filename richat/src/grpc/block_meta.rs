@@ -6,7 +6,7 @@ use {
     richat_proto::geyser::{CommitmentLevel as CommitmentLevelProto, SlotStatus},
     solana_clock::{MAX_PROCESSING_AGE, Slot},
     std::{collections::HashMap, future::Future, sync::Arc},
-    tokio::sync::oneshot,
+    tokio::sync::{mpsc, oneshot},
     tonic::Status,
 };
 
@@ -32,14 +32,14 @@ struct BlockStatus {
 
 #[derive(Debug, Clone)]
 pub struct BlockMetaStorage {
-    messages_tx: kanal::AsyncSender<ParsedMessage>,
-    requests_tx: kanal::AsyncSender<Request>,
+    messages_tx: mpsc::UnboundedSender<ParsedMessage>,
+    requests_tx: mpsc::Sender<Request>,
 }
 
 impl BlockMetaStorage {
     pub fn new(request_queue_size: usize) -> (Self, impl Future<Output = anyhow::Result<()>>) {
-        let (messages_tx, messages_rx) = kanal::unbounded_async();
-        let (requests_tx, requests_rx) = kanal::bounded_async(request_queue_size);
+        let (messages_tx, messages_rx) = mpsc::unbounded_channel();
+        let (requests_tx, requests_rx) = mpsc::channel(request_queue_size);
 
         let me = Self {
             messages_tx,
@@ -51,8 +51,8 @@ impl BlockMetaStorage {
     }
 
     async fn work(
-        messages_rx: kanal::AsyncReceiver<ParsedMessage>,
-        requests_rx: kanal::AsyncReceiver<Request>,
+        mut messages_rx: mpsc::UnboundedReceiver<ParsedMessage>,
+        mut requests_rx: mpsc::Receiver<Request>,
     ) {
         let mut blocks = HashMap::<Slot, BlockMeta, RandomState>::default();
         let mut blockhashes = HashMap::<Arc<String>, BlockStatus, RandomState>::default();
@@ -64,7 +64,7 @@ impl BlockMetaStorage {
             tokio::select! {
                 biased;
                 message = messages_rx.recv() => match message {
-                    Ok(ParsedMessage::Slot(msg)) => {
+                    Some(ParsedMessage::Slot(msg)) => {
                         let slot = msg.slot();
                         let status = msg.status();
                         if status == SlotStatus::SlotConfirmed {
@@ -85,7 +85,7 @@ impl BlockMetaStorage {
                             blocks.retain(|bslot, _block| *bslot >= slot);
                         }
                     }
-                    Ok(ParsedMessage::BlockMeta(msg)) => {
+                    Some(ParsedMessage::BlockMeta(msg)) => {
                         let slot = msg.slot();
                         let entry = blocks.entry(slot).or_default();
                         entry.slot = slot;
@@ -98,13 +98,13 @@ impl BlockMetaStorage {
                         processed = processed.max(slot);
                         gauge!(metrics::GRPC_BLOCK_META_SLOT, "commitment" => "processed").set(slot as f64);
                     }
-                    Ok(_) => {}
-                    Err(_) => break,
+                    Some(_) => {}
+                    None => break,
                 },
                 request = requests_rx.recv() => {
                     gauge!(metrics::GRPC_BLOCK_META_QUEUE_SIZE).decrement(1);
                     match request {
-                        Ok(Request::GetBlock(tx, commitment)) => {
+                        Some(Request::GetBlock(tx, commitment)) => {
                             let slot = match commitment {
                                 CommitmentLevelProto::Processed => processed,
                                 CommitmentLevelProto::Confirmed => confirmed,
@@ -113,7 +113,7 @@ impl BlockMetaStorage {
                             let block = blocks.get(&slot).cloned();
                             let _ = tx.send(block);
                         }
-                        Ok(Request::IsBlockhashValid(tx, blockhash, commitment)) => {
+                        Some(Request::IsBlockhashValid(tx, blockhash, commitment)) => {
                             let slot = match commitment {
                                 CommitmentLevelProto::Processed => processed,
                                 CommitmentLevelProto::Confirmed => confirmed,
@@ -128,7 +128,7 @@ impl BlockMetaStorage {
                             };
                             let _ = tx.send(value);
                         }
-                        Err(_) => break,
+                        None => break,
                     }
                 }
             };
@@ -136,7 +136,7 @@ impl BlockMetaStorage {
     }
 
     pub fn push(&self, message: ParsedMessage) {
-        let _ = self.messages_tx.try_send(message);
+        let _ = self.messages_tx.send(message);
     }
 
     async fn send_request<T>(
@@ -180,4 +180,156 @@ enum Request {
         String,
         CommitmentLevelProto,
     ),
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        richat_filter::message::{MessageBlockMeta, MessageSlot},
+        richat_proto::geyser::SubscribeUpdateBlockMeta,
+        std::time::Duration,
+    };
+
+    fn slot_message(slot: Slot, status: SlotStatus) -> ParsedMessage {
+        ParsedMessage::Slot(Arc::new(MessageSlot::Prost {
+            slot,
+            parent: None,
+            status,
+            dead_error: None,
+            created_at: Default::default(),
+            size: 1,
+        }))
+    }
+
+    fn block_meta_message(slot: Slot, blockhash: &str, block_height: Slot) -> ParsedMessage {
+        ParsedMessage::BlockMeta(Arc::new(MessageBlockMeta::Prost {
+            block_meta: SubscribeUpdateBlockMeta {
+                slot,
+                blockhash: blockhash.to_owned(),
+                block_height: Some(richat_proto::convert_to::create_block_height(block_height)),
+                ..Default::default()
+            },
+            block_height,
+            created_at: Default::default(),
+            size: 1,
+        }))
+    }
+
+    /// `push` is fire and forget, so wait for the worker to reach a known slot
+    /// instead of assuming it has drained the message channel.
+    async fn wait_for_slot(
+        storage: &BlockMetaStorage,
+        commitment: CommitmentLevelProto,
+        slot: Slot,
+    ) -> BlockMeta {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(block) = storage.get_block(commitment).await
+                    && block.slot == slot
+                {
+                    return block;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("worker never reported slot {slot} at {commitment:?}"))
+    }
+
+    // Regression guard for the channel type this worker reads requests from.
+    //
+    // The worker reads messages and requests in one `tokio::select!`. `select!` drops the
+    // future of every branch that does not finish, so the request receiver is cancelled on
+    // any iteration a message wins. A receiver whose `recv()` is cancel safe leaves the
+    // value in the channel; one that is not discards a value it has already taken. The
+    // request then never reaches the worker, its `oneshot` sender dies, the caller gets
+    // `aborted("failed to wait response")`, and GRPC_BLOCK_META_QUEUE_SIZE leaks by one.
+    //
+    // `tokio::sync::mpsc::recv` is documented cancel safe. `kanal` 0.1.1 is not: its
+    // `ReceiveFuture::drop` calls `drop_local_data()` on a value the sender already handed
+    // over. This test fails if anyone swaps mpsc back for kanal.
+    //
+    // This asserts the property directly rather than racing the worker. Reproducing the
+    // interleaving is timing dependent and so makes a flaky test; cancelling the future by
+    // hand is the same operation `select!` performs, and is deterministic.
+    #[tokio::test]
+    async fn request_channel_recv_is_cancel_safe() {
+        let (tx, mut rx) = mpsc::channel::<Request>(4);
+
+        let mut recv = Box::pin(rx.recv());
+        assert!(
+            futures::poll!(recv.as_mut()).is_pending(),
+            "recv() should park while the channel is empty"
+        );
+
+        let (block_tx, _block_rx) = oneshot::channel();
+        tx.send(Request::GetBlock(block_tx, CommitmentLevelProto::Processed))
+            .await
+            .expect("worker receiver is alive");
+
+        // Exactly what `select!` does to the losing branch.
+        drop(recv);
+
+        let request = rx
+            .recv()
+            .await
+            .expect("cancelling a parked recv() must not consume the request");
+        assert!(matches!(request, Request::GetBlock(_, _)));
+    }
+
+    #[tokio::test]
+    async fn get_block_tracks_each_commitment_level() {
+        let (storage, _worker) = BlockMetaStorage::new(16);
+
+        storage.push(block_meta_message(10, "hash-10", 100));
+        let processed = wait_for_slot(&storage, CommitmentLevelProto::Processed, 10).await;
+        assert_eq!(processed.blockhash.as_str(), "hash-10");
+        assert_eq!(processed.block_height, 100);
+
+        // A block is only confirmed once its slot status says so, not when its
+        // meta arrives.
+        storage.push(slot_message(10, SlotStatus::SlotConfirmed));
+        let confirmed = wait_for_slot(&storage, CommitmentLevelProto::Confirmed, 10).await;
+        assert_eq!(confirmed.blockhash.as_str(), "hash-10");
+
+        // Processed advances ahead of confirmed rather than moving with it.
+        storage.push(block_meta_message(11, "hash-11", 101));
+        let processed = wait_for_slot(&storage, CommitmentLevelProto::Processed, 11).await;
+        assert_eq!(processed.blockhash.as_str(), "hash-11");
+        assert_eq!(
+            storage
+                .get_block(CommitmentLevelProto::Confirmed)
+                .await
+                .expect("confirmed block still available")
+                .slot,
+            10,
+            "confirmed must not follow processed"
+        );
+    }
+
+    #[tokio::test]
+    async fn is_blockhash_valid_separates_known_from_unknown() {
+        let (storage, _worker) = BlockMetaStorage::new(16);
+
+        storage.push(block_meta_message(20, "hash-20", 200));
+        storage.push(slot_message(20, SlotStatus::SlotConfirmed));
+        wait_for_slot(&storage, CommitmentLevelProto::Confirmed, 20).await;
+
+        let (valid, slot) = storage
+            .is_blockhash_valid("hash-20".to_owned(), CommitmentLevelProto::Confirmed)
+            .await
+            .expect("known blockhash answered");
+        assert!(valid, "a blockhash the worker has seen must be valid");
+        assert_eq!(slot, 20);
+
+        let status = storage
+            .is_blockhash_valid(
+                "not-a-blockhash".to_owned(),
+                CommitmentLevelProto::Confirmed,
+            )
+            .await
+            .expect_err("an unseen blockhash has no entry, so the worker sends None");
+        assert_eq!(status.code(), tonic::Code::Aborted);
+    }
 }
