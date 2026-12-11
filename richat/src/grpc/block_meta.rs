@@ -81,7 +81,7 @@ impl BlockMetaStorage {
                             gauge!(metrics::GRPC_BLOCK_META_SLOT, "commitment" => "finalized").set(slot as f64);
 
                             // cleanup
-                            blockhashes.retain(|_blockhash, bentry| bentry.last_valid_block_height < entry.block_height);
+                            blockhashes.retain(|_blockhash, bentry| bentry.last_valid_block_height > entry.block_height);
                             blocks.retain(|bslot, _block| *bslot >= slot);
                         }
                     }
@@ -331,5 +331,54 @@ mod tests {
             .await
             .expect_err("an unseen blockhash has no entry, so the worker sends None");
         assert_eq!(status.code(), tonic::Code::Aborted);
+    }
+
+    // A finalized slot triggers the only cleanup pass over `blockhashes`. `retain` keeps the
+    // entries its predicate returns true for, so the predicate must describe a blockhash that
+    // is still usable: one whose `last_valid_block_height` is still ahead of the chain.
+    //
+    // An inverted predicate fails in both directions at once. It evicts every live blockhash,
+    // so `IsBlockhashValid` answers `Aborted` for a blockhash a client just received, and it
+    // keeps every expired one, so the map grows for as long as the process runs.
+    #[tokio::test]
+    async fn finalize_keeps_live_blockhashes_and_drops_expired_ones() {
+        let (storage, _worker) = BlockMetaStorage::new(16);
+
+        // `hash-10` stays valid until block height 100 + MAX_PROCESSING_AGE.
+        storage.push(block_meta_message(10, "hash-10", 100));
+        storage.push(block_meta_message(11, "hash-11", 101));
+        storage.push(slot_message(11, SlotStatus::SlotFinalized));
+        wait_for_slot(&storage, CommitmentLevelProto::Finalized, 11).await;
+
+        let (valid, slot) = storage
+            .is_blockhash_valid("hash-10".to_owned(), CommitmentLevelProto::Finalized)
+            .await
+            .expect("cleanup must keep a blockhash that is still within MAX_PROCESSING_AGE");
+        assert!(
+            valid,
+            "block height 101 is still below 100 + MAX_PROCESSING_AGE"
+        );
+        assert_eq!(slot, 11);
+
+        // Finalizing past 100 + MAX_PROCESSING_AGE puts `hash-10` out of range for good.
+        let expired_height = 100 + MAX_PROCESSING_AGE as u64 + 1;
+        storage.push(block_meta_message(12, "hash-12", expired_height));
+        storage.push(slot_message(12, SlotStatus::SlotFinalized));
+        wait_for_slot(&storage, CommitmentLevelProto::Finalized, 12).await;
+
+        let status = storage
+            .is_blockhash_valid("hash-10".to_owned(), CommitmentLevelProto::Finalized)
+            .await
+            .expect_err("cleanup must drop a blockhash that can never be valid again");
+        assert_eq!(status.code(), tonic::Code::Aborted);
+
+        let (valid, _slot) = storage
+            .is_blockhash_valid("hash-12".to_owned(), CommitmentLevelProto::Finalized)
+            .await
+            .expect("the blockhash of the finalized block survives its own cleanup pass");
+        assert!(
+            valid,
+            "a block is always within MAX_PROCESSING_AGE of itself"
+        );
     }
 }

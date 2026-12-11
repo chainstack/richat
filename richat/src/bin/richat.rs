@@ -16,7 +16,7 @@ use {
     },
     richat_filter::message::MessageParserEncoding,
     signal_hook::{
-        consts::{SIGHUP, SIGINT},
+        consts::{SIGHUP, SIGINT, SIGTERM},
         iterator::Signals,
     },
     std::{
@@ -226,16 +226,21 @@ fn main() -> anyhow::Result<()> {
     })?;
     threads.push(("richatApp".to_owned(), Some(apps_jh)));
 
-    let mut signals = Signals::new([SIGINT, SIGHUP])?;
+    let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
     'outer: while threads.iter().any(|th| th.1.is_some()) {
         for signal in signals.pending() {
             match signal {
-                SIGINT => {
+                SIGINT | SIGTERM => {
+                    let name = if signal == SIGINT {
+                        "SIGINT"
+                    } else {
+                        "SIGTERM"
+                    };
                     if shutdown.is_cancelled() {
-                        warn!("SIGINT received again, shutdown now");
+                        warn!("{name} received again, shutdown now");
                         break 'outer;
                     }
-                    info!("SIGINT received...");
+                    info!("{name} received...");
                     shutdown.cancel();
                 }
                 SIGHUP => {
