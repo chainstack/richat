@@ -1334,14 +1334,68 @@ impl ReplayInfo {
 mod tests {
     use {
         super::{
-            Arc, CommitmentLevel, MessageSlot, Ordering, ParsedMessage, ReceiverSync, RecvError,
-            SenderShared, SharedChannel, SlotStatus, optional_slot_gauge_value,
-            update_storage_slot_metrics,
+            Arc, CommitmentLevel, DedupInfoAccountTransactionKey, MessageAccount, MessageSlot,
+            Ordering, ParsedMessage, Pubkey, ReceiverSync, RecvError, SenderShared, SharedChannel,
+            Signature, SlotStatus, optional_slot_gauge_value, update_storage_slot_metrics,
         },
+        richat_proto::geyser::SubscribeUpdateAccountInfo,
         std::collections::BTreeMap,
     };
 
     const RING: usize = 4;
+
+    // The dedup key is built for every account update from every source. The
+    // prost parser passes a transaction signature through at whatever length it
+    // arrived, so a source that sends a malformed one reaches this conversion.
+    // Converting it with `expect` panicked the process, which drops every
+    // connected client at once and does so on both replicas, since they read the
+    // same upstreams.
+    //
+    // Absent is the right answer: block rewards and system writes already have no
+    // signature, so the dedup path handles `None` as an ordinary case.
+    #[test]
+    fn dedup_key_treats_a_malformed_signature_as_absent() {
+        fn account(txn_signature: Option<Vec<u8>>) -> MessageAccount {
+            MessageAccount::Prost {
+                pubkey: Pubkey::new_from_array([7; 32]),
+                owner: Pubkey::new_from_array([8; 32]),
+                account: SubscribeUpdateAccountInfo {
+                    pubkey: vec![7; 32],
+                    owner: vec![8; 32],
+                    txn_signature,
+                    ..Default::default()
+                },
+                slot: 1,
+                is_startup: false,
+                created_at: Default::default(),
+                size: 1,
+            }
+        }
+
+        for len in [0, 1, 5, 63, 65, 128] {
+            let msg = account(Some(vec![1; len]));
+            assert!(
+                DedupInfoAccountTransactionKey::from(&msg)
+                    .signature
+                    .is_none(),
+                "a {len}-byte signature is not a signature and must not panic"
+            );
+        }
+
+        let good = account(Some(vec![3; 64]));
+        assert_eq!(
+            DedupInfoAccountTransactionKey::from(&good).signature,
+            Some(Signature::from([3; 64])),
+            "a well formed signature must still be kept"
+        );
+
+        let none = account(None);
+        assert!(
+            DedupInfoAccountTransactionKey::from(&none)
+                .signature
+                .is_none()
+        );
+    }
 
     fn slot_message(slot: u64) -> ParsedMessage {
         ParsedMessage::Slot(Arc::new(MessageSlot::Prost {
@@ -1471,9 +1525,21 @@ struct DedupInfoAccountTransactionKey {
 impl From<&MessageAccount> for DedupInfoAccountTransactionKey {
     fn from(value: &MessageAccount) -> Self {
         Self {
-            signature: value
-                .txn_signature()
-                .map(|sig| sig.try_into().expect("valid signature")),
+            // No signature is an ordinary value here: block rewards and system
+            // account writes have none, and the dedup path already handles that.
+            // A signature that is present but not of signature length is an
+            // upstream protocol violation. Treat it as absent rather than
+            // panicking: this runs on every account update from every source, so
+            // one malformed message from any one source would otherwise take the
+            // whole process down, and every client with it. Count it so that a
+            // source sending them is visible.
+            signature: value.txn_signature().and_then(|sig| match sig.try_into() {
+                Ok(signature) => Some(signature),
+                Err(_) => {
+                    counter!(metrics::CHANNEL_INVALID_TXN_SIGNATURE_TOTAL).increment(1);
+                    None
+                }
+            }),
             pubkey: *value.pubkey(),
         }
     }
