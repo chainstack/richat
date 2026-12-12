@@ -977,7 +977,15 @@ impl MessageTransaction {
                 ..
             } => match signature_offset {
                 Some(offset) => &buffer[*offset..*offset + SIGNATURE_BYTES],
-                None => panic!("transaction should have valid signature"),
+                // Empty, not a panic. The limited decoder rejects a signature of
+                // the wrong length but never requires the field to be there,
+                // unlike `transaction` beside it, and proto3 omits an empty one,
+                // so a transaction with no signature parses and reaches every
+                // caller of this: the id hasher on the ingest path, the
+                // subscription filters, and the encoders. None of them needs to
+                // end the process over it -- empty bytes match no filter, and
+                // they are what the source sent.
+                None => &[],
             },
             Self::Prost { transaction, .. } => &transaction.signature,
         }
@@ -1386,6 +1394,20 @@ mod tests {
         assert_eq!(
             limited(Some(0), vec![7; SIGNATURE_BYTES]).signature_checked(),
             Some(Signature::from([7; SIGNATURE_BYTES])),
+            "a well formed signature must still be read"
+        );
+
+        // The raw accessor has to be total too: the id hasher on the ingest path
+        // and the subscription filters all read through it, and any one of them
+        // panicking ends the process just as surely as the dedup key did.
+        assert_eq!(
+            limited(None, vec![]).signature_ref(),
+            &[] as &[u8],
+            "no signature offset must read as empty, not panic"
+        );
+        assert_eq!(
+            limited(Some(0), vec![7; SIGNATURE_BYTES]).signature_ref(),
+            &[7; SIGNATURE_BYTES],
             "a well formed signature must still be read"
         );
     }

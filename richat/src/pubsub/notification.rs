@@ -156,9 +156,14 @@ impl RpcTransactionUpdate {
                     max_supported_transaction_version,
                 )),
             ),
-            TransactionDetails::Signatures => {
-                (Some(signature_encode(message.signature().as_array())), None)
-            }
+            // Already optional, so a transaction without a usable signature
+            // simply has none rather than ending the process.
+            TransactionDetails::Signatures => (
+                message
+                    .signature_checked()
+                    .map(|signature| signature_encode(signature.as_array())),
+                None,
+            ),
             TransactionDetails::None => (None, None),
             TransactionDetails::Accounts => (
                 None,
