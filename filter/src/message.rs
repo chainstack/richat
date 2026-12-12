@@ -941,6 +941,18 @@ impl MessageTransaction {
         )
     }
 
+    /// Like [`Self::signature`], but returns `None` instead of panicking when the
+    /// signature is not of signature length.
+    ///
+    /// The prost parser does not check this field, so its length comes straight
+    /// from the wire and an upstream can present any of them, including none at
+    /// all. Callers on the message path must use this rather than `signature`.
+    pub fn signature_checked(&self) -> Option<Signature> {
+        <[u8; SIGNATURE_BYTES]>::try_from(self.signature_ref())
+            .ok()
+            .map(Signature::from)
+    }
+
     pub fn signature_ref(&self) -> &[u8] {
         match self {
             Self::Limited {

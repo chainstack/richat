@@ -571,36 +571,60 @@ impl Sender {
                 Message::Transaction(msg) => {
                     // we keep some space for account updates without signature
                     let index = msg.index() as usize + 1_000;
-                    match dedup.transactions.entry(msg.signature()) {
-                        HashMapEntry::Occupied(mut entry) => {
-                            let entry = entry.get_mut();
-                            if let DedupInfoTransactionIndex::Accounts(vec) = entry {
-                                for mut msg in vec.drain(..) {
-                                    msg.update_write_version(index as u64);
-                                    messages.push(ParsedMessage::Account(Arc::new(msg)));
-                                }
+                    // The prost parser does not check the signature length, so this
+                    // is upstream data. It cannot key the dedup map, but passing the
+                    // message through costs at worst a duplicate, where the previous
+                    // `expect` cost the whole process.
+                    if let Some(signature) = msg.signature_checked() {
+                        match dedup.transactions.entry(signature) {
+                            HashMapEntry::Occupied(mut entry) => {
+                                let entry = entry.get_mut();
+                                if let DedupInfoTransactionIndex::Accounts(vec) = entry {
+                                    for mut msg in vec.drain(..) {
+                                        msg.update_write_version(index as u64);
+                                        messages.push(ParsedMessage::Account(Arc::new(msg)));
+                                    }
 
-                                *entry = DedupInfoTransactionIndex::Index(index);
+                                    *entry = DedupInfoTransactionIndex::Index(index);
+                                    messages.push(ParsedMessage::Transaction(Arc::new(msg)));
+                                }
+                            }
+                            HashMapEntry::Vacant(entry) => {
+                                entry.insert(DedupInfoTransactionIndex::Index(index));
                                 messages.push(ParsedMessage::Transaction(Arc::new(msg)));
                             }
                         }
-                        HashMapEntry::Vacant(entry) => {
-                            entry.insert(DedupInfoTransactionIndex::Index(index));
-                            messages.push(ParsedMessage::Transaction(Arc::new(msg)));
-                        }
+                    } else {
+                        counter!(metrics::CHANNEL_INVALID_MESSAGE_TOTAL, "reason" => "transaction_signature")
+                            .increment(1);
+                        messages.push(ParsedMessage::Transaction(Arc::new(msg)));
                     }
                 }
                 Message::Entry(msg) => {
                     let index = msg.index() as usize;
-                    if dedup.entries.len() <= index {
-                        dedup.entries.resize(
-                            index.next_power_of_two().max(dedup.entries.len() * 2),
-                            false,
-                        );
-                    }
-                    if !dedup.entries[index] {
-                        dedup.entries[index] = true;
+                    if index >= DEDUP_ENTRY_INDEX_MAX {
+                        // The index is unvalidated wire data and it sizes the
+                        // allocation below, so an implausible one must never reach
+                        // it: a large value asks for gigabytes, and one past
+                        // `usize::MAX / 2` wraps `next_power_of_two` to zero, which
+                        // leaves the index out of bounds on the line after.
+                        counter!(metrics::CHANNEL_INVALID_MESSAGE_TOTAL, "reason" => "entry_index")
+                            .increment(1);
                         messages.push(ParsedMessage::Entry(Arc::new(msg)));
+                    } else {
+                        if dedup.entries.len() <= index {
+                            // `index + 1`, because `next_power_of_two` of a power of two
+                            // is itself: resizing to `index` leaves `entries[index]` one
+                            // past the end.
+                            dedup.entries.resize(
+                                (index + 1).next_power_of_two().max(dedup.entries.len() * 2),
+                                false,
+                            );
+                        }
+                        if !dedup.entries[index] {
+                            dedup.entries[index] = true;
+                            messages.push(ParsedMessage::Entry(Arc::new(msg)));
+                        }
                     }
                 }
                 Message::BlockMeta(msg) => {
@@ -609,8 +633,18 @@ impl Sender {
                         messages.push(ParsedMessage::BlockMeta(Arc::new(msg)));
                     }
                 }
-                Message::Block(_) => unreachable!(),
+                // richat never subscribes to Block, and the limited parser rejects
+                // it outright, but the prost parser builds it, so an upstream can
+                // still send one. Drop it here so both `unreachable!` arms on the
+                // `ParsedMessage::Block` path stay genuinely unreachable.
+                Message::Block(_) => {
+                    counter!(metrics::CHANNEL_INVALID_MESSAGE_TOTAL, "reason" => "block_unsupported")
+                        .increment(1);
+                }
             };
+        } else if matches!(message, Message::Block(_)) {
+            counter!(metrics::CHANNEL_INVALID_MESSAGE_TOTAL, "reason" => "block_unsupported")
+                .increment(1);
         } else {
             messages.push(message.into());
         }
@@ -1334,11 +1368,18 @@ impl ReplayInfo {
 mod tests {
     use {
         super::{
-            Arc, CommitmentLevel, DedupInfoAccountTransactionKey, MessageAccount, MessageSlot,
-            Ordering, ParsedMessage, Pubkey, ReceiverSync, RecvError, SenderShared, SharedChannel,
-            Signature, SlotStatus, optional_slot_gauge_value, update_storage_slot_metrics,
+            Arc, CancellationToken, CommitmentLevel, ConfigChannelInner,
+            DedupInfoAccountTransactionKey, Message, MessageAccount, MessageBlock,
+            MessageBlockMeta, MessageEntry, MessageParserEncoding, MessageSlot, MessageTransaction,
+            Messages, Ordering, ParsedMessage, Pubkey, ReceiverSync, RecvError, Sender,
+            SenderShared, SharedChannel, Signature, SlotStatus, optional_slot_gauge_value,
+            update_storage_slot_metrics,
         },
-        richat_proto::geyser::SubscribeUpdateAccountInfo,
+        richat_filter::message::MessageBlockCreatedAt,
+        richat_proto::geyser::{
+            SubscribeUpdateAccountInfo, SubscribeUpdateBlockMeta, SubscribeUpdateEntry,
+            SubscribeUpdateTransactionInfo,
+        },
         std::collections::BTreeMap,
     };
 
@@ -1484,6 +1525,110 @@ mod tests {
         assert!(!receiver(&shared).is_lagged(CommitmentLevel::Finalized, 0));
     }
 
+    // The three cases below all reach `Sender::push` with dedup on, which is the
+    // production configuration, and each one panicked the whole process before
+    // these guards. A panic here is not one bad message: it drops every client on
+    // both replicas at once, because the replicas read the same upstreams.
+    fn dedup_sender() -> Sender {
+        let (mut messages, _threads) = Messages::new(
+            MessageParserEncoding::Prost,
+            ConfigChannelInner {
+                max_messages: 16,
+                max_bytes: 64 * 1024,
+                storage: None,
+            },
+            true,
+            false,
+            false,
+            CancellationToken::new(),
+        )
+        .expect("a channel with no storage always opens");
+        messages
+            .to_sender(1)
+            .expect("a sender with no storage always builds")
+            .0
+    }
+
+    fn entry(index: u64) -> Message {
+        Message::Entry(MessageEntry::Prost {
+            entry: SubscribeUpdateEntry {
+                slot: 1,
+                index,
+                ..Default::default()
+            },
+            created_at: Default::default(),
+            size: 1,
+        })
+    }
+
+    // `next_power_of_two` of a power of two is itself, so resizing to the index
+    // left the vector one element short of the index it was grown for. 512 is the
+    // first such index on a real stream: `entries` starts at 256, so a source that
+    // joins mid slot and sends entry 512 first was enough.
+    #[test]
+    fn an_entry_index_on_a_power_of_two_boundary_is_in_bounds() {
+        dedup_sender().push(true, "test", entry(512));
+    }
+
+    // The index arrives unvalidated and sizes an allocation. Near `usize::MAX` the
+    // power-of-two round up overflows: it wraps to zero in release, where the
+    // profile sets no overflow checks, and the index is then past the end.
+    #[test]
+    fn an_implausible_entry_index_is_dropped_rather_than_allocated() {
+        dedup_sender().push(true, "test", entry(u64::MAX));
+    }
+
+    // The prost parser copies the signature field through at whatever length it
+    // arrived, and the dedup map keyed on it with an `expect`. Omitting the field
+    // entirely was enough.
+    #[test]
+    fn a_malformed_transaction_signature_does_not_panic_the_ingest() {
+        for signature in [vec![], vec![9; 5], vec![9; 65]] {
+            dedup_sender().push(
+                true,
+                "test",
+                Message::Transaction(MessageTransaction::Prost {
+                    error: None,
+                    account_keys: Default::default(),
+                    transaction: SubscribeUpdateTransactionInfo {
+                        signature,
+                        index: 1,
+                        ..Default::default()
+                    },
+                    slot: 1,
+                    created_at: Default::default(),
+                    size: 1,
+                }),
+            );
+        }
+    }
+
+    // richat never subscribes to Block, but the prost parser builds one, so an
+    // upstream can send it and both arms that handled it said `unreachable!`.
+    #[test]
+    fn an_unsupported_block_message_is_dropped_on_both_dedup_paths() {
+        let block = || {
+            Message::Block(MessageBlock {
+                accounts: vec![],
+                transactions: vec![],
+                entries: vec![],
+                block_meta: Arc::new(MessageBlockMeta::Prost {
+                    block_meta: SubscribeUpdateBlockMeta {
+                        slot: 1,
+                        ..Default::default()
+                    },
+                    block_height: 1,
+                    created_at: Default::default(),
+                    size: 1,
+                }),
+                created_at: MessageBlockCreatedAt::Prost(Default::default()),
+            })
+        };
+
+        dedup_sender().push(true, "test", block());
+        dedup_sender().push(false, "test", block());
+    }
+
     #[test]
     fn storage_slot_metrics_report_empty_as_negative_one() {
         update_storage_slot_metrics(&BTreeMap::new());
@@ -1492,6 +1637,11 @@ mod tests {
         assert_eq!(optional_slot_gauge_value(Some(42)), 42.0);
     }
 }
+
+/// An entry index above this cannot be real: a slot holds thousands of entries,
+/// not millions. The index arrives unvalidated from a source and is used to size
+/// an allocation, so it is bounded before it gets there.
+const DEDUP_ENTRY_INDEX_MAX: usize = 1 << 20;
 
 #[derive(Debug)]
 struct DedupInfo {
@@ -1536,7 +1686,8 @@ impl From<&MessageAccount> for DedupInfoAccountTransactionKey {
             signature: value.txn_signature().and_then(|sig| match sig.try_into() {
                 Ok(signature) => Some(signature),
                 Err(_) => {
-                    counter!(metrics::CHANNEL_INVALID_TXN_SIGNATURE_TOTAL).increment(1);
+                    counter!(metrics::CHANNEL_INVALID_MESSAGE_TOTAL, "reason" => "account_txn_signature")
+                        .increment(1);
                     None
                 }
             }),
