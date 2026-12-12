@@ -175,12 +175,9 @@ impl Storage {
             }
 
             if req.state.read_finished && req.state.messages.is_empty() {
-                if let Some(head) = req.messages.get_head_by_replay_index(current_head + 1) {
+                let head = req.messages.get_head_by_replay_index(current_head + 1);
+                if let Some(head) = head {
                     locked_state.head = IndexLocation::Memory(head);
-                } else {
-                    req.state.read_error = Some(Status::internal(
-                        "failed to connect replay index to memory channel",
-                    ));
                 }
 
                 req.metric_cpu_usage
@@ -188,6 +185,19 @@ impl Storage {
                 drop(locked_state);
                 if pushed {
                     req.client.wake();
+                }
+                // Sent here rather than stored on the request for the top of the
+                // loop to pick up. Only a request put back as `prev_request`
+                // reaches that code, and this one is dropped at the end of the
+                // iteration, so a stored error would go nowhere and the client
+                // would hold a stream that never carries another message and
+                // never ends. Keepalive pings hold that stream up, so a watchdog
+                // does not see it either.
+                if head.is_none() {
+                    req.client.push_error(
+                        "storage_read",
+                        Status::internal("failed to connect replay index to memory channel"),
+                    );
                 }
                 ReplayQueue::drop_req(&storage.replay_queue);
                 continue;
