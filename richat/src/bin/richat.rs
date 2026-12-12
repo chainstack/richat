@@ -26,7 +26,7 @@ use {
             atomic::{AtomicBool, Ordering},
         },
         thread::{self, sleep},
-        time::Duration,
+        time::{Duration, Instant},
     },
     tokio::sync::Notify,
     tokio_util::sync::CancellationToken,
@@ -239,6 +239,13 @@ fn main() -> anyhow::Result<()> {
     // staying in the loop lets the rest stop at their own next check and be
     // joined, and the error is still what the process exits with.
     let mut thread_error = None;
+    // Nothing escalates a stuck shutdown on its own: no signal was sent, so no
+    // SIGKILL follows, and several threads end only when the last holder of a
+    // channel or a connection goes away rather than when the token is
+    // cancelled. One client that stops reading could then hold the process open
+    // for good. Waiting is still worth doing, but not without an end.
+    const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(30);
+    let mut shutdown_deadline: Option<Instant> = None;
 
     'outer: while threads.iter().any(|th| th.1.is_some()) {
         for signal in signals.pending() {
@@ -255,6 +262,7 @@ fn main() -> anyhow::Result<()> {
                     }
                     info!("{name} received...");
                     shutdown.cancel();
+                    shutdown_deadline.get_or_insert_with(Instant::now);
                 }
                 SIGHUP => {
                     if sources_sighup_reload {
@@ -277,18 +285,32 @@ fn main() -> anyhow::Result<()> {
                             error!("thread {name} failed: {error:?}");
                             thread_error.get_or_insert(error);
                             shutdown.cancel();
+                            shutdown_deadline.get_or_insert_with(Instant::now);
                         }
                         Err(_) => {
                             error!("thread {name} panicked");
                             thread_error
                                 .get_or_insert_with(|| anyhow::anyhow!("thread {name} panicked"));
                             shutdown.cancel();
+                            shutdown_deadline.get_or_insert_with(Instant::now);
                         }
                     }
                 } else {
                     *tjh = Some(jh);
                 }
             }
+        }
+
+        if let Some(started) = shutdown_deadline
+            && started.elapsed() > SHUTDOWN_DEADLINE
+        {
+            let stuck = threads
+                .iter()
+                .filter_map(|(name, jh)| jh.is_some().then_some(name.as_str()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            warn!("shutdown did not finish in {SHUTDOWN_DEADLINE:?}, still running: {stuck}");
+            break 'outer;
         }
 
         sleep(Duration::from_millis(25));
