@@ -51,6 +51,7 @@ pub const STORAGE_REPLAY_DECOMPRESSED_BYTES_TOTAL: &str = "storage_replay_decomp
 pub const STORAGE_DISK_SIZE_BYTES: &str = "storage_disk_size_bytes";
 pub const GRPC_BLOCK_META_SLOT: &str = "grpc_block_meta_slot"; // commitment
 pub const GRPC_BLOCK_META_QUEUE_SIZE: &str = "grpc_block_meta_queue_size";
+pub const GRPC_BLOCK_META_LAGGED_TOTAL: &str = "grpc_block_meta_lagged_total";
 pub const GRPC_REQUESTS_TOTAL: &str = "grpc_requests_total"; // x_subscription_id, method
 pub const GRPC_SUBSCRIBE_TOTAL: &str = "grpc_subscribe_total"; // x_subscription_id
 pub const GRPC_SUBSCRIBE_MESSAGES_COUNT_TOTAL: &str = "grpc_subscribe_messages_count_total"; // x_subscription_id, message
@@ -135,6 +136,10 @@ pub fn setup() -> Result<PrometheusHandle, BuildError> {
     describe_gauge!(STORAGE_DISK_SIZE_BYTES, "Total disk size of storage (metadata + segments) in bytes");
     describe_gauge!(GRPC_BLOCK_META_SLOT, "Latest slot in gRPC block meta");
     describe_gauge!(GRPC_BLOCK_META_QUEUE_SIZE, "Number of gRPC requests to block meta data");
+    describe_counter!(
+        GRPC_BLOCK_META_LAGGED_TOTAL,
+        "Times the block meta worker fell behind the channel and resumed from the current tail"
+    );
     describe_counter!(GRPC_REQUESTS_TOTAL, "Number of gRPC requests per method");
     describe_gauge!(GRPC_SUBSCRIBE_TOTAL, "Number of gRPC subscriptions");
     describe_counter!(GRPC_SUBSCRIBE_MESSAGES_COUNT_TOTAL, "Number of gRPC messages in subscriptions by type");
