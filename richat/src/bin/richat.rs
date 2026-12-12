@@ -79,6 +79,12 @@ fn main() -> anyhow::Result<()> {
     let shutdown = CancellationToken::new();
     let is_ready = Arc::new(AtomicBool::new(false));
 
+    // Registered before any startup work. richat is PID 1 under a container
+    // runtime, and the kernel drops a signal PID 1 has no handler for, so a
+    // stop that arrives while storage is opening would otherwise be lost and
+    // the process would wait out its whole grace period.
+    let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
+
     // Create channel runtime (receive messages from solana node / richat)
     let config_path = args.config.clone();
     let sources_parser = config.channel.get_messages_parser();
@@ -226,7 +232,6 @@ fn main() -> anyhow::Result<()> {
     })?;
     threads.push(("richatApp".to_owned(), Some(apps_jh)));
 
-    let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
     'outer: while threads.iter().any(|th| th.1.is_some()) {
         for signal in signals.pending() {
             match signal {
