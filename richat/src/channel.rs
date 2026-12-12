@@ -395,6 +395,12 @@ impl Messages {
         self.get_shared(commitment).tail.load(Ordering::Relaxed)
     }
 
+    /// The oldest position still readable: everything below it has been
+    /// overwritten. A reader that lagged resumes here to keep what survives.
+    pub fn get_current_head(&self, commitment: CommitmentLevel) -> u64 {
+        self.get_shared(commitment).head.load(Ordering::Relaxed)
+    }
+
     pub fn get_current_tail_with_replay(
         &self,
         commitment: CommitmentLevel,
@@ -570,7 +576,7 @@ impl Sender {
                 }
                 Message::Transaction(msg) => {
                     // we keep some space for account updates without signature
-                    let index = msg.index() as usize + 1_000;
+                    let index = (msg.index() as usize).saturating_add(1_000);
                     // The prost parser does not check the signature length, so this
                     // is upstream data. It cannot key the dedup map, but passing the
                     // message through costs at worst a duplicate, where the previous

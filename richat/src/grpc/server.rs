@@ -310,7 +310,13 @@ impl GrpcServer {
                 // than guess.
                 Err(RecvError::Lagged) => {
                     counter!(metrics::GRPC_BLOCK_META_LAGGED_TOTAL).increment(1);
-                    head = messages.get_current_tail(CommitmentLevel::Processed) + 1;
+                    // The oldest position still in the ring, not the newest.
+                    // Everything between the two is readable and holds the
+                    // block metas this worker exists to track, so resuming at
+                    // the tail would throw away the whole ring -- around a
+                    // hundred slots -- and leave the unary calls reporting not
+                    // ready far longer than the lag itself lasted.
+                    head = messages.get_current_head(CommitmentLevel::Processed);
                     continue;
                 }
                 Err(error) => return Err(error.into()),
