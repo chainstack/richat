@@ -372,6 +372,17 @@ mod tests {
             .expect_err("cleanup must drop a blockhash that can never be valid again");
         assert_eq!(status.code(), tonic::Code::Aborted);
 
+        // `hash-11` expires exactly on the height just finalized. Validity is
+        // `block_height < last_valid_block_height`, so a blockhash whose limit
+        // equals the current height is already invalid and can never recover.
+        // The pass must drop it. This is the case that tells `>` from `>=`.
+        assert_eq!(expired_height, 101 + MAX_PROCESSING_AGE as u64);
+        let status = storage
+            .is_blockhash_valid("hash-11".to_owned(), CommitmentLevelProto::Finalized)
+            .await
+            .expect_err("a blockhash expiring exactly on this height is already invalid");
+        assert_eq!(status.code(), tonic::Code::Aborted);
+
         let (valid, _slot) = storage
             .is_blockhash_valid("hash-12".to_owned(), CommitmentLevelProto::Finalized)
             .await
