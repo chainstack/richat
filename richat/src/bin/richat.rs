@@ -232,6 +232,14 @@ fn main() -> anyhow::Result<()> {
     })?;
     threads.push(("richatApp".to_owned(), Some(apps_jh)));
 
+    // Kept rather than returned on the spot. A thread that ends badly ends the
+    // process, and returning here would do that without cancelling the token, so
+    // every other thread would be killed mid-work instead of winding down -- the
+    // exact outcome the signal handling above exists to avoid. Cancelling and
+    // staying in the loop lets the rest stop at their own next check and be
+    // joined, and the error is still what the process exits with.
+    let mut thread_error = None;
+
     'outer: while threads.iter().any(|th| th.1.is_some()) {
         for signal in signals.pending() {
             match signal {
@@ -263,10 +271,20 @@ fn main() -> anyhow::Result<()> {
         for (name, tjh) in threads.iter_mut() {
             if let Some(jh) = tjh.take() {
                 if jh.is_finished() {
-                    let _: () = jh
-                        .join()
-                        .unwrap_or_else(|_| panic!("{name} thread join failed"))?;
-                    info!("thread {name} finished");
+                    match jh.join() {
+                        Ok(Ok(())) => info!("thread {name} finished"),
+                        Ok(Err(error)) => {
+                            error!("thread {name} failed: {error:?}");
+                            thread_error.get_or_insert(error);
+                            shutdown.cancel();
+                        }
+                        Err(_) => {
+                            error!("thread {name} panicked");
+                            thread_error
+                                .get_or_insert_with(|| anyhow::anyhow!("thread {name} panicked"));
+                            shutdown.cancel();
+                        }
+                    }
                 } else {
                     *tjh = Some(jh);
                 }
@@ -276,7 +294,10 @@ fn main() -> anyhow::Result<()> {
         sleep(Duration::from_millis(25));
     }
 
-    Ok(())
+    match thread_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 async fn load_config_for_reloading(
