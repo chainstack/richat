@@ -93,7 +93,8 @@ impl BlockMetaStorage {
                         entry.block_height = msg.block_height();
                         entry.processed = true;
                         let bentry = blockhashes.entry(Arc::clone(&entry.blockhash)).or_default();
-                        bentry.last_valid_block_height = entry.block_height + MAX_PROCESSING_AGE as u64;
+                        bentry.last_valid_block_height =
+                            entry.block_height.saturating_add(MAX_PROCESSING_AGE as u64);
                         bentry.processed = true;
                         processed = processed.max(slot);
                         gauge!(metrics::GRPC_BLOCK_META_SLOT, "commitment" => "processed").set(slot as f64);
@@ -110,7 +111,17 @@ impl BlockMetaStorage {
                                 CommitmentLevelProto::Confirmed => confirmed,
                                 CommitmentLevelProto::Finalized => finalized,
                             };
-                            let block = blocks.get(&slot).cloned();
+                            // A slot status creates the entry, so an entry can
+                            // exist with none of a block's fields set. `processed`
+                            // is what says the block meta arrived and filled them
+                            // in; without it the answer is a block of zeros, and a
+                            // client cannot tell that from a real one. `None` is
+                            // the not-ready answer, and the caller turns it into an
+                            // error.
+                            let block = blocks
+                                .get(&slot)
+                                .filter(|block| block.processed)
+                                .cloned();
                             let _ = tx.send(block);
                         }
                         Some(Request::IsBlockhashValid(tx, blockhash, commitment)) => {
@@ -125,7 +136,7 @@ impl BlockMetaStorage {
                             // map, so the two are indistinguishable by query time
                             // anyway. `None` is reserved for having no block at this
                             // commitment yet, which is a real not-ready condition.
-                            let value = blocks.get(&slot).map(|block| {
+                            let value = blocks.get(&slot).filter(|block| block.processed).map(|block| {
                                 let valid = blockhashes.get(&blockhash).is_some_and(|entry| {
                                     block.block_height <= entry.last_valid_block_height
                                 });
@@ -310,6 +321,53 @@ mod tests {
                 .slot,
             10,
             "confirmed must not follow processed"
+        );
+    }
+
+    // A slot status creates the map entry, so a confirmed or finalized status
+    // that arrives before its block meta left an entry with every block field
+    // still at its default. That was served as a successful answer: slot 0, an
+    // empty blockhash, block height 0, and so a `lastValidBlockHeight` of 150. A
+    // client has no way to tell that from a real block, and a real node fails the
+    // call instead of answering when it has no block at that commitment.
+    #[tokio::test]
+    async fn a_slot_without_its_block_meta_is_never_served_as_a_block() {
+        let (storage, _worker) = BlockMetaStorage::new(16);
+
+        storage.push(block_meta_message(10, "hash-10", 100));
+        storage.push(slot_message(10, SlotStatus::SlotConfirmed));
+        wait_for_slot(&storage, CommitmentLevelProto::Confirmed, 10).await;
+
+        // Confirmed for 11, whose meta never arrives.
+        storage.push(slot_message(11, SlotStatus::SlotConfirmed));
+
+        let not_ready = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match storage.get_block(CommitmentLevelProto::Confirmed).await {
+                    // Before the worker has read the new status, 10 is still the
+                    // right answer. Nothing else ever is.
+                    Ok(block) => assert_eq!(
+                        block.slot, 10,
+                        "served a block whose meta never arrived: {block:?}"
+                    ),
+                    Err(_) => return,
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(
+            not_ready.is_ok(),
+            "confirmed moved to a slot with no meta, so the call must fail rather than answer"
+        );
+
+        // The same entry must not answer a blockhash query either.
+        assert!(
+            storage
+                .is_blockhash_valid("hash-10".to_owned(), CommitmentLevelProto::Confirmed)
+                .await
+                .is_err(),
+            "a blockhash check against a block with no meta must fail, not answer false"
         );
     }
 
