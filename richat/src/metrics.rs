@@ -73,6 +73,7 @@ pub const GRPC_SUBSCRIBE_BACKLOGGED_TOTAL: &str = "grpc_subscribe_backlogged_tot
 pub const GRPC_SUBSCRIBE_CLOSED_TOTAL: &str = "grpc_subscribe_closed_total"; // x_subscription_id, stream, reason
 pub const SOURCE_CONNECTED: &str = "source_connected"; // source
 pub const SOURCE_RECONNECTS_TOTAL: &str = "source_reconnects_total"; // source, reason
+pub const SOURCE_MESSAGES_SKIPPED_TOTAL: &str = "source_messages_skipped_total"; // source, kind
 pub const PUBSUB_SLOT: &str = "pubsub_slot"; // commitment
 pub const PUBSUB_CACHED_SIGNATURES_TOTAL: &str = "pubsub_cached_signatures_total";
 pub const PUBSUB_STORED_MESSAGES_COUNT_TOTAL: &str = "pubsub_stored_messages_count_total";
@@ -178,6 +179,10 @@ pub fn setup() -> Result<PrometheusHandle, BuildError> {
     describe_counter!(GRPC_SUBSCRIBE_CLOSED_TOTAL, "Subscriptions terminated by the server, by stream and reason; reason=lagged means the client could not keep up and lost data");
     describe_gauge!(SOURCE_CONNECTED, "1 while the source subscription is established, 0 while disconnected or reconnecting");
     describe_counter!(SOURCE_RECONNECTS_TOTAL, "Source subscription drops by reason");
+    describe_counter!(
+        SOURCE_MESSAGES_SKIPPED_TOTAL,
+        "Upstream updates dropped because richat cannot represent them, by update kind"
+    );
     describe_gauge!(PUBSUB_SLOT, "Latest slot handled in PubSub by commitment");
     describe_gauge!(PUBSUB_CACHED_SIGNATURES_TOTAL, "Number of cached signatures");
     describe_gauge!(PUBSUB_STORED_MESSAGES_COUNT_TOTAL, "Number of stored filtered messages in cache");

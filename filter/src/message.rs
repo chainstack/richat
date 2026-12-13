@@ -454,7 +454,9 @@ impl MessageParserProst {
                                 account,
                                 slot: message.slot,
                                 is_startup: false,
-                                bank_id: Some(message.bank_id),
+                                // Block.bank_id is a plain uint64, so 0 is
+                                // indistinguishable from unset on the wire.
+                                bank_id: (message.bank_id != 0).then_some(message.bank_id),
                                 created_at,
                                 size: PUBKEY_BYTES + PUBKEY_BYTES + encoded_len + 32,
                             }))
@@ -1362,6 +1364,12 @@ mod tests {
             filter::Filter,
         },
         maplit::hashmap,
+        prost::Message as _,
+        prost_types::Timestamp,
+        richat_proto::geyser::{
+            SubscribeUpdate, SubscribeUpdateAccount, SubscribeUpdateAccountInfo,
+            subscribe_update::UpdateOneof,
+        },
         solana_account::ReadableAccount,
         solana_commitment_config::CommitmentLevel,
     };
@@ -1586,5 +1594,110 @@ mod tests {
         assert_eq!(msg.write_version(), u64::MAX, "inc valid write version");
         let msg2 = parse(encode(&msg, None), MessageParserEncoding::Prost);
         assert_eq!(msg, msg2, "write version update failed");
+    }
+
+    const BANK_ID: u64 = 7_431;
+    const TXN_INDEX: u64 = 42;
+
+    /// An account update carrying every field the v18 schema added.
+    fn account_update_with_new_fields() -> Vec<u8> {
+        SubscribeUpdate {
+            filters: vec![],
+            created_at: Some(Timestamp {
+                seconds: 1,
+                nanos: 0,
+            }),
+            update_oneof: Some(UpdateOneof::Account(SubscribeUpdateAccount {
+                account: Some(SubscribeUpdateAccountInfo {
+                    pubkey: vec![1; 32],
+                    lamports: 10,
+                    owner: vec![2; 32],
+                    executable: false,
+                    rent_epoch: 0,
+                    data: vec![9; 16],
+                    write_version: 5,
+                    txn_signature: None,
+                    txn_index: Some(TXN_INDEX),
+                }),
+                slot: 100,
+                is_startup: false,
+                bank_id: Some(BANK_ID),
+            })),
+        }
+        .encode_to_vec()
+    }
+
+    fn decode_account(bytes: &[u8]) -> SubscribeUpdateAccount {
+        match SubscribeUpdate::decode(bytes)
+            .expect("valid update")
+            .update_oneof
+            .expect("update_oneof")
+        {
+            UpdateOneof::Account(account) => account,
+            other => panic!("expected account update, got {other:?}"),
+        }
+    }
+
+    /// The `Prost` parser decodes and re-encodes every update, and prost has no
+    /// store for unrecognised fields — so any field missing from the compiled
+    /// schema is destroyed by the round trip, silently and on both sides. This
+    /// is the guard for that whole class: it fails if a field the node sent
+    /// does not come back out.
+    #[test]
+    fn prost_round_trip_keeps_the_v18_fields() {
+        let msg = parse(
+            account_update_with_new_fields(),
+            MessageParserEncoding::Prost,
+        );
+        let account = decode_account(&encode(&msg, None));
+
+        assert_eq!(account.bank_id, Some(BANK_ID), "bank_id must survive");
+        assert_eq!(
+            account.account.expect("account").txn_index,
+            Some(TXN_INDEX),
+            "txn_index must survive"
+        );
+    }
+
+    /// The `Limited` parser re-emits the original bytes when no data slice is
+    /// configured, so it preserves these fields without knowing they exist.
+    #[test]
+    fn limited_round_trip_keeps_the_v18_fields() {
+        let msg = parse(
+            account_update_with_new_fields(),
+            MessageParserEncoding::Limited,
+        );
+        let account = decode_account(&encode(&msg, None));
+
+        assert_eq!(account.bank_id, Some(BANK_ID), "bank_id must survive");
+        assert_eq!(
+            account.account.expect("account").txn_index,
+            Some(TXN_INDEX),
+            "txn_index must survive"
+        );
+    }
+
+    /// KNOWN GAP, asserted so it cannot widen unnoticed: a data slice forces
+    /// the `Limited` path to rebuild the account instead of re-emitting it, and
+    /// the hand-written encoder has no field for either value. The same holds
+    /// for `TransactionStatus` and the composite `Block`. Production runs the
+    /// `Prost` parser, so this is not a live data loss — but it does mean the
+    /// two parsers return different bytes for one subscription. When the
+    /// encoder learns these fields, this test should start failing; update it
+    /// to match `limited_round_trip_keeps_the_v18_fields`.
+    #[test]
+    fn limited_with_data_slice_still_drops_the_v18_fields() {
+        let msg = parse(
+            account_update_with_new_fields(),
+            MessageParserEncoding::Limited,
+        );
+        let account = decode_account(&encode(&msg, Some((0, 4))));
+
+        assert_eq!(account.bank_id, None, "known gap: bank_id is rebuilt away");
+        assert_eq!(
+            account.account.expect("account").txn_index,
+            None,
+            "known gap: txn_index is rebuilt away"
+        );
     }
 }
