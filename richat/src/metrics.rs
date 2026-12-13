@@ -22,9 +22,15 @@ use {
 
 pub const BLOCK_MESSAGE_FAILED: &str = "block_message_failed"; // reason
 pub const CHANNEL_EVENTS_RECEIVED: &str = "channel_events_received"; // source, type
+pub const CHANNEL_INVALID_MESSAGE_TOTAL: &str = "channel_invalid_message_total"; // reason
 pub const CHANNEL_SLOT: &str = "channel_slot"; // commitment
+pub const CHANNEL_SLOT_BEHIND_FINALIZED_TOTAL: &str = "channel_slot_behind_finalized_total"; // source
+pub const CHANNEL_SLOT_BEHIND_EVICTED_TOTAL: &str = "channel_slot_behind_evicted_total"; // source
 pub const CHANNEL_MESSAGES_TOTAL: &str = "channel_messages_total";
 pub const CHANNEL_SLOTS_TOTAL: &str = "channel_slots_total";
+pub const CHANNEL_UNFINALIZED_SLOTS_TOTAL: &str = "channel_unfinalized_slots_total";
+pub const CHANNEL_UNFINALIZED_BYTES_TOTAL: &str = "channel_unfinalized_bytes_total";
+pub const CHANNEL_UNFINALIZED_EVICTED_TOTAL: &str = "channel_unfinalized_evicted_total";
 pub const CHANNEL_BYTES_TOTAL: &str = "channel_bytes_total";
 pub const CHANNEL_MEMORY_FIRST_SLOT: &str = "channel_memory_first_slot";
 pub const CHANNEL_MEMORY_LAST_SLOT: &str = "channel_memory_last_slot";
@@ -50,6 +56,7 @@ pub const STORAGE_REPLAY_DECOMPRESSED_BYTES_TOTAL: &str = "storage_replay_decomp
 pub const STORAGE_DISK_SIZE_BYTES: &str = "storage_disk_size_bytes";
 pub const GRPC_BLOCK_META_SLOT: &str = "grpc_block_meta_slot"; // commitment
 pub const GRPC_BLOCK_META_QUEUE_SIZE: &str = "grpc_block_meta_queue_size";
+pub const GRPC_BLOCK_META_LAGGED_TOTAL: &str = "grpc_block_meta_lagged_total";
 pub const GRPC_REQUESTS_TOTAL: &str = "grpc_requests_total"; // x_subscription_id, method
 pub const GRPC_SUBSCRIBE_TOTAL: &str = "grpc_subscribe_total"; // x_subscription_id
 pub const GRPC_SUBSCRIBE_MESSAGES_COUNT_TOTAL: &str = "grpc_subscribe_messages_count_total"; // x_subscription_id, message
@@ -95,9 +102,33 @@ pub fn setup() -> Result<PrometheusHandle, BuildError> {
 
     describe_counter!(BLOCK_MESSAGE_FAILED, "Block message reconstruction errors");
     describe_counter!(CHANNEL_EVENTS_RECEIVED, "Total number of received messages by source");
+    describe_counter!(
+        CHANNEL_INVALID_MESSAGE_TOTAL,
+        "Messages from a source that a well behaved upstream would not send, by reason"
+    );
     describe_gauge!(CHANNEL_SLOT, "Latest slot in channel by commitment");
+    describe_counter!(
+        CHANNEL_SLOT_BEHIND_FINALIZED_TOTAL,
+        "Messages dropped because their slot is at or below the finalized watermark, by source"
+    );
+    describe_counter!(
+        CHANNEL_SLOT_BEHIND_EVICTED_TOTAL,
+        "Messages dropped because their slot was already dropped under memory pressure, by source"
+    );
     describe_gauge!(CHANNEL_MESSAGES_TOTAL, "Total number of messages in channel");
     describe_gauge!(CHANNEL_SLOTS_TOTAL, "Total number of slots in channel");
+    describe_gauge!(
+        CHANNEL_UNFINALIZED_SLOTS_TOTAL,
+        "Slots held for Block assembly and cross-source dedup that are not finalized yet"
+    );
+    describe_gauge!(
+        CHANNEL_UNFINALIZED_BYTES_TOTAL,
+        "Total size of the messages held for slots that are not finalized yet"
+    );
+    describe_counter!(
+        CHANNEL_UNFINALIZED_EVICTED_TOTAL,
+        "Slots dropped because unfinalized bookkeeping reached its byte cap"
+    );
     describe_gauge!(CHANNEL_BYTES_TOTAL, "Total size of all messages in channel");
     describe_gauge!(CHANNEL_MEMORY_FIRST_SLOT, "Oldest slot currently retained in the processed in-memory channel; -1 when empty");
     describe_gauge!(CHANNEL_MEMORY_LAST_SLOT, "Newest slot currently retained in the processed in-memory channel; -1 when empty");
@@ -130,6 +161,10 @@ pub fn setup() -> Result<PrometheusHandle, BuildError> {
     describe_gauge!(STORAGE_DISK_SIZE_BYTES, "Total disk size of storage (metadata + segments) in bytes");
     describe_gauge!(GRPC_BLOCK_META_SLOT, "Latest slot in gRPC block meta");
     describe_gauge!(GRPC_BLOCK_META_QUEUE_SIZE, "Number of gRPC requests to block meta data");
+    describe_counter!(
+        GRPC_BLOCK_META_LAGGED_TOTAL,
+        "Times the block meta worker fell behind the channel and resumed from the current tail"
+    );
     describe_counter!(GRPC_REQUESTS_TOTAL, "Number of gRPC requests per method");
     describe_gauge!(GRPC_SUBSCRIBE_TOTAL, "Number of gRPC subscriptions");
     describe_counter!(GRPC_SUBSCRIBE_MESSAGES_COUNT_TOTAL, "Number of gRPC messages in subscriptions by type");

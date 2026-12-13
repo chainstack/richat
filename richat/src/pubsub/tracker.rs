@@ -536,13 +536,19 @@ pub fn subscriptions_worker(
                             }
                         }
                         (SubscribeMethod::Logs, ParsedMessage::Transaction(message)) => {
-                            if let Some((err, logs)) = subscription.config.filter_logs(message) {
+                            // A logs notification is a signature and its logs.
+                            // Without a signature there is no notification to
+                            // make, so the message is skipped rather than
+                            // panicked on.
+                            if let Some((err, logs)) = subscription.config.filter_logs(message)
+                                && let Some(signature) = message.signature_checked()
+                            {
                                 let json = RpcNotification::serialize_with_context(
                                     "logsNotification",
                                     subscription.id,
                                     message.slot(),
                                     &RpcLogsResponse {
-                                        signature: signature_encode(message.signature().as_array()),
+                                        signature: signature_encode(signature.as_array()),
                                         err: err.map(Into::into),
                                         logs,
                                     },
@@ -747,6 +753,12 @@ impl CachedSignatures {
     }
 
     fn add_signature(&mut self, message: &MessageTransaction) {
+        // The signature is unvalidated wire data, and the ingest path now passes
+        // a malformed one through rather than ending the process. The cache is
+        // keyed on it, so there is nothing here to key and nothing to do.
+        let Some(signature) = message.signature_checked() else {
+            return;
+        };
         if let Ok(err) = convert_from::create_tx_error(message.error().as_ref()) {
             while self.signatures.len() >= self.signatures_max || self.slots.len() >= self.slots_max
             {
@@ -759,7 +771,7 @@ impl CachedSignatures {
             }
 
             self.signatures.insert(
-                message.signature(),
+                signature,
                 CachedSignature {
                     slot: message.slot(),
                     err,
@@ -768,7 +780,7 @@ impl CachedSignatures {
             self.slots
                 .entry(message.slot())
                 .or_default()
-                .push(message.signature());
+                .push(signature);
 
             gauge!(metrics::PUBSUB_CACHED_SIGNATURES_TOTAL).set(self.signatures.len() as f64);
         }

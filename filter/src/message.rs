@@ -941,6 +941,34 @@ impl MessageTransaction {
         )
     }
 
+    /// Like [`Self::signature`], but returns `None` instead of panicking when the
+    /// signature is not of signature length.
+    ///
+    /// The prost parser does not check this field, so its length comes straight
+    /// from the wire and an upstream can present any of them, including none at
+    /// all. Callers on the message path must use this rather than `signature`.
+    pub fn signature_checked(&self) -> Option<Signature> {
+        // Reads the field itself rather than going through `signature_ref`,
+        // which panics for a limited message with no signature offset. The
+        // limited decoder rejects a signature of the wrong length but never
+        // requires the field to be there at all, unlike `transaction` beside
+        // it, and proto3 omits an empty one -- so absent reaches here.
+        let bytes = match self {
+            Self::Limited {
+                signature_offset,
+                buffer,
+                ..
+            } => {
+                let offset = (*signature_offset)?;
+                buffer.get(offset..offset + SIGNATURE_BYTES)?
+            }
+            Self::Prost { transaction, .. } => transaction.signature.as_slice(),
+        };
+        <[u8; SIGNATURE_BYTES]>::try_from(bytes)
+            .ok()
+            .map(Signature::from)
+    }
+
     pub fn signature_ref(&self) -> &[u8] {
         match self {
             Self::Limited {
@@ -949,7 +977,15 @@ impl MessageTransaction {
                 ..
             } => match signature_offset {
                 Some(offset) => &buffer[*offset..*offset + SIGNATURE_BYTES],
-                None => panic!("transaction should have valid signature"),
+                // Empty, not a panic. The limited decoder rejects a signature of
+                // the wrong length but never requires the field to be there,
+                // unlike `transaction` beside it, and proto3 omits an empty one,
+                // so a transaction with no signature parses and reaches every
+                // caller of this: the id hasher on the ingest path, the
+                // subscription filters, and the encoders. None of them needs to
+                // end the process over it -- empty bytes match no filter, and
+                // they are what the source sent.
+                None => &[],
             },
             Self::Prost { transaction, .. } => &transaction.signature,
         }
@@ -1302,7 +1338,10 @@ impl MessageBlockCreatedAt {
 #[cfg(test)]
 mod tests {
     use {
-        super::{Message, MessageAccount, MessageParserEncoding, MessageRef},
+        super::{
+            Message, MessageAccount, MessageParserEncoding, MessageRef, MessageTransaction,
+            SIGNATURE_BYTES, Signature,
+        },
         crate::{
             config::{ConfigFilter, ConfigFilterAccounts, ConfigFilterAccountsDataSlice},
             filter::Filter,
@@ -1313,6 +1352,65 @@ mod tests {
     };
 
     static MESSAGE: &str = "0a0012af010aa6010a2088f1ffa3a2dfe617bdc4e3573251a322e3fcae81e5a457390e64751c00a465e210e0d54a1a2006aa09548b50476ad462f91f89a3015033264fc9abd5270020a9d142334742fb28ffffffffffffffffff013208c921f474e044612838e3e1acc2b53042405bd620fab28d3c0b78b3ead9f04d1c4d6dffeac4ffa7c679a6570b0226557c10b4c4016d937e06044b4e49d9d7916524d5dfa26297c5f638c3d11f846410bc0510e5ddaca2015a0c08e1c79ec10610ebef838601";
+
+    // `signature_checked` is what the ingest path uses to key the dedup map, so
+    // it has to answer for every message that parses, not panic on some of them.
+    // The limited decoder rejects a signature of the wrong length but never
+    // requires the field to be present, and proto3 omits an empty one, so a
+    // transaction with no signature at all reaches here with no offset. Reading
+    // it through `signature_ref` panicked, which ends the whole process.
+    #[test]
+    fn signature_checked_answers_for_a_limited_message_without_one() {
+        fn limited(signature_offset: Option<usize>, buffer: Vec<u8>) -> MessageTransaction {
+            MessageTransaction::Limited {
+                signature_offset,
+                error: None,
+                account_keys: Default::default(),
+                is_vote: false,
+                index: 0,
+                transaction_range: 0..0,
+                transaction: Default::default(),
+                slot: 1,
+                created_at: Default::default(),
+                buffer,
+                range: 0..0,
+            }
+        }
+
+        assert_eq!(
+            limited(None, vec![]).signature_checked(),
+            None,
+            "no signature offset must answer absent, not panic"
+        );
+
+        // An offset the buffer cannot satisfy is the same answer, not a slice
+        // out of bounds.
+        assert_eq!(
+            limited(Some(1), vec![7; SIGNATURE_BYTES]).signature_checked(),
+            None,
+            "an offset past the end of the buffer must answer absent"
+        );
+
+        assert_eq!(
+            limited(Some(0), vec![7; SIGNATURE_BYTES]).signature_checked(),
+            Some(Signature::from([7; SIGNATURE_BYTES])),
+            "a well formed signature must still be read"
+        );
+
+        // The raw accessor has to be total too: the id hasher on the ingest path
+        // and the subscription filters all read through it, and any one of them
+        // panicking ends the process just as surely as the dedup key did.
+        assert_eq!(
+            limited(None, vec![]).signature_ref(),
+            &[] as &[u8],
+            "no signature offset must read as empty, not panic"
+        );
+        assert_eq!(
+            limited(Some(0), vec![7; SIGNATURE_BYTES]).signature_ref(),
+            &[7; SIGNATURE_BYTES],
+            "a well formed signature must still be read"
+        );
+    }
 
     fn parse(data: Vec<u8>, parser: MessageParserEncoding) -> MessageAccount {
         if let Message::Account(msg) = Message::parse(data.into(), parser).expect("valid message") {

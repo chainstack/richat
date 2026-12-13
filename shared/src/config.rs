@@ -164,6 +164,23 @@ where
         .map_err(|_| de::Error::custom("size value exceeds usize maximum"))
 }
 
+pub fn deserialize_humansize_usize_option<'de, D>(
+    deserializer: D,
+) -> Result<Option<usize>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Option::<&str>::deserialize(deserializer)? {
+        Some(size) => Size::from_str(size)
+            .map_err(|error| de::Error::custom(format!("failed to parse size {size:?}: {error}")))?
+            .to_bytes()
+            .try_into()
+            .map(Some)
+            .map_err(|_| de::Error::custom("size value exceeds usize maximum")),
+        None => Ok(None),
+    }
+}
+
 #[derive(Debug, Error)]
 enum DecodeXTokenError {
     #[error(transparent)]

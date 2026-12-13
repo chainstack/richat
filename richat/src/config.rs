@@ -9,7 +9,8 @@ use {
     richat_metrics::ConfigMetrics,
     richat_shared::{
         config::{
-            ConfigTokio, deserialize_affinity, deserialize_humansize_usize, deserialize_num_str,
+            ConfigTokio, deserialize_affinity, deserialize_humansize_usize,
+            deserialize_humansize_usize_option, deserialize_num_str,
         },
         tracing::ConfigTracing,
     },
@@ -217,7 +218,33 @@ pub struct ConfigChannelInner {
     pub max_messages: usize,
     #[serde(deserialize_with = "deserialize_humansize_usize")]
     pub max_bytes: usize,
+    /// Cap on the per-slot bookkeeping held for slots that are not finalized yet:
+    /// the messages kept to assemble a Block, and the cross-source dedup tables.
+    /// That bookkeeping is freed only when a slot is finalized, so if finality
+    /// stops reaching the channel nothing frees it and the process grows until it
+    /// is killed. Past this many bytes the oldest unfinalized slot is dropped.
+    /// Defaults to half of `max_bytes`. Verify it against
+    /// `channel_unfinalized_bytes_total` on a live node before trusting it: how
+    /// many slots it buys depends on how far behind finality runs and on how big
+    /// the slots are, and both vary by several times.
+    #[serde(default, deserialize_with = "deserialize_humansize_usize_option")]
+    pub max_unfinalized_bytes: Option<usize>,
     pub storage: Option<ConfigStorage>,
+}
+
+/// Floor under `max_unfinalized_bytes`. A cap smaller than a single slot evicts
+/// the slot being filled on almost every message, which assembles no Block, holds
+/// no dedup table and writes a fresh storage index each time -- worse in every
+/// respect than the unbounded growth the cap exists to stop. Mainnet slots run
+/// tens to low hundreds of MiB, so a gibibyte is comfortably several of them.
+const MIN_UNFINALIZED_BYTES: usize = 1024 * 1024 * 1024;
+
+impl ConfigChannelInner {
+    pub fn max_unfinalized_bytes(&self) -> usize {
+        self.max_unfinalized_bytes
+            .unwrap_or(self.max_bytes / 2)
+            .max(MIN_UNFINALIZED_BYTES)
+    }
 }
 
 impl Default for ConfigChannelInner {
@@ -225,6 +252,7 @@ impl Default for ConfigChannelInner {
         Self {
             max_messages: 2_097_152, // aligned to power of 2, ~20k/slot should give us ~100 slots
             max_bytes: 15 * 1024 * 1024 * 1024, // 15GiB with ~150MiB/slot should give us ~100 slots
+            max_unfinalized_bytes: None,
             storage: None,
         }
     }
@@ -489,5 +517,49 @@ where
         other => Err(de::Error::custom(format!(
             "unsupported compression algorithm: \"{other}\""
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ConfigChannelInner, MIN_UNFINALIZED_BYTES};
+
+    // A cap below one slot evicts the slot being filled on nearly every message,
+    // which is strictly worse than no cap: no Block is ever assembled, no dedup
+    // table survives, and with storage every message writes a new start index.
+    // Nothing in the config format stops someone writing a small number here.
+    #[test]
+    fn an_unfinalized_cap_below_one_slot_is_raised_to_the_floor() {
+        for asked in [0, 1, 1024, MIN_UNFINALIZED_BYTES - 1] {
+            let config = ConfigChannelInner {
+                max_unfinalized_bytes: Some(asked),
+                ..Default::default()
+            };
+            assert_eq!(
+                config.max_unfinalized_bytes(),
+                MIN_UNFINALIZED_BYTES,
+                "a cap of {asked} bytes should have been raised to the floor"
+            );
+        }
+    }
+
+    // The floor must not quietly override a deliberate, workable cap.
+    #[test]
+    fn an_unfinalized_cap_above_the_floor_is_kept() {
+        let asked = MIN_UNFINALIZED_BYTES * 3;
+        let config = ConfigChannelInner {
+            max_unfinalized_bytes: Some(asked),
+            ..Default::default()
+        };
+        assert_eq!(config.max_unfinalized_bytes(), asked);
+    }
+
+    // The default is half of max_bytes, which on any sane max_bytes clears the
+    // floor on its own.
+    #[test]
+    fn the_default_unfinalized_cap_is_half_of_max_bytes() {
+        let config = ConfigChannelInner::default();
+        assert_eq!(config.max_unfinalized_bytes(), config.max_bytes / 2);
+        assert!(config.max_bytes / 2 > MIN_UNFINALIZED_BYTES);
     }
 }

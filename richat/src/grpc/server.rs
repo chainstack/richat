@@ -295,10 +295,31 @@ impl GrpcServer {
                 }
             }
 
-            let Some(message) = receiver.try_recv(CommitmentLevel::Processed, head)? else {
-                counter = COUNTER_LIMIT;
-                sleep(Duration::from_micros(100));
-                continue;
+            let message = match receiver.try_recv(CommitmentLevel::Processed, head) {
+                Ok(Some(message)) => message,
+                Ok(None) => {
+                    counter = COUNTER_LIMIT;
+                    sleep(Duration::from_micros(100));
+                    continue;
+                }
+                // Falling behind the channel is not a reason to end the process.
+                // This worker keeps only the newest block meta per commitment, so
+                // the next one restores it, while ending here takes every
+                // streaming client down as well -- a far larger failure than a
+                // gap in the unary answers, which now report not ready rather
+                // than guess.
+                Err(RecvError::Lagged) => {
+                    counter!(metrics::GRPC_BLOCK_META_LAGGED_TOTAL).increment(1);
+                    // The oldest position still in the ring, not the newest.
+                    // Everything between the two is readable and holds the
+                    // block metas this worker exists to track, so resuming at
+                    // the tail would throw away the whole ring -- around a
+                    // hundred slots -- and leave the unary calls reporting not
+                    // ready far longer than the lag itself lasted.
+                    head = messages.get_current_head(CommitmentLevel::Processed);
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
             };
             head += 1;
 

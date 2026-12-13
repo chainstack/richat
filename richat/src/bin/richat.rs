@@ -16,7 +16,7 @@ use {
     },
     richat_filter::message::MessageParserEncoding,
     signal_hook::{
-        consts::{SIGHUP, SIGINT},
+        consts::{SIGHUP, SIGINT, SIGTERM},
         iterator::Signals,
     },
     std::{
@@ -26,7 +26,7 @@ use {
             atomic::{AtomicBool, Ordering},
         },
         thread::{self, sleep},
-        time::Duration,
+        time::{Duration, Instant},
     },
     tokio::sync::Notify,
     tokio_util::sync::CancellationToken,
@@ -78,6 +78,12 @@ fn main() -> anyhow::Result<()> {
     // Shutdown channel/flag
     let shutdown = CancellationToken::new();
     let is_ready = Arc::new(AtomicBool::new(false));
+
+    // Registered before any startup work. richat is PID 1 under a container
+    // runtime, and the kernel drops a signal PID 1 has no handler for, so a
+    // stop that arrives while storage is opening would otherwise be lost and
+    // the process would wait out its whole grace period.
+    let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
 
     // Create channel runtime (receive messages from solana node / richat)
     let config_path = args.config.clone();
@@ -226,17 +232,37 @@ fn main() -> anyhow::Result<()> {
     })?;
     threads.push(("richatApp".to_owned(), Some(apps_jh)));
 
-    let mut signals = Signals::new([SIGINT, SIGHUP])?;
+    // Kept rather than returned on the spot. A thread that ends badly ends the
+    // process, and returning here would do that without cancelling the token, so
+    // every other thread would be killed mid-work instead of winding down -- the
+    // exact outcome the signal handling above exists to avoid. Cancelling and
+    // staying in the loop lets the rest stop at their own next check and be
+    // joined, and the error is still what the process exits with.
+    let mut thread_error = None;
+    // Nothing escalates a stuck shutdown on its own: no signal was sent, so no
+    // SIGKILL follows, and several threads end only when the last holder of a
+    // channel or a connection goes away rather than when the token is
+    // cancelled. One client that stops reading could then hold the process open
+    // for good. Waiting is still worth doing, but not without an end.
+    const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(30);
+    let mut shutdown_deadline: Option<Instant> = None;
+
     'outer: while threads.iter().any(|th| th.1.is_some()) {
         for signal in signals.pending() {
             match signal {
-                SIGINT => {
+                SIGINT | SIGTERM => {
+                    let name = if signal == SIGINT {
+                        "SIGINT"
+                    } else {
+                        "SIGTERM"
+                    };
                     if shutdown.is_cancelled() {
-                        warn!("SIGINT received again, shutdown now");
+                        warn!("{name} received again, shutdown now");
                         break 'outer;
                     }
-                    info!("SIGINT received...");
+                    info!("{name} received...");
                     shutdown.cancel();
+                    shutdown_deadline.get_or_insert_with(Instant::now);
                 }
                 SIGHUP => {
                     if sources_sighup_reload {
@@ -253,20 +279,47 @@ fn main() -> anyhow::Result<()> {
         for (name, tjh) in threads.iter_mut() {
             if let Some(jh) = tjh.take() {
                 if jh.is_finished() {
-                    let _: () = jh
-                        .join()
-                        .unwrap_or_else(|_| panic!("{name} thread join failed"))?;
-                    info!("thread {name} finished");
+                    match jh.join() {
+                        Ok(Ok(())) => info!("thread {name} finished"),
+                        Ok(Err(error)) => {
+                            error!("thread {name} failed: {error:?}");
+                            thread_error.get_or_insert(error);
+                            shutdown.cancel();
+                            shutdown_deadline.get_or_insert_with(Instant::now);
+                        }
+                        Err(_) => {
+                            error!("thread {name} panicked");
+                            thread_error
+                                .get_or_insert_with(|| anyhow::anyhow!("thread {name} panicked"));
+                            shutdown.cancel();
+                            shutdown_deadline.get_or_insert_with(Instant::now);
+                        }
+                    }
                 } else {
                     *tjh = Some(jh);
                 }
             }
         }
 
+        if let Some(started) = shutdown_deadline
+            && started.elapsed() > SHUTDOWN_DEADLINE
+        {
+            let stuck = threads
+                .iter()
+                .filter_map(|(name, jh)| jh.is_some().then_some(name.as_str()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            warn!("shutdown did not finish in {SHUTDOWN_DEADLINE:?}, still running: {stuck}");
+            break 'outer;
+        }
+
         sleep(Duration::from_millis(25));
     }
 
-    Ok(())
+    match thread_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 async fn load_config_for_reloading(
