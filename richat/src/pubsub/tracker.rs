@@ -864,6 +864,7 @@ impl SlotTransactionStatsItem {
             && self.num_entries == self.num_entries_received
         {
             let message = MessageSlot::Prost {
+                bank_id: None,
                 slot: self.slot,
                 parent: None,
                 status: SlotStatus::SlotProcessed,

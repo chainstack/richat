@@ -557,7 +557,12 @@ impl ActionSubscribe {
 
         let mut entries: EntryFilterMap = HashMap::new();
         if self.entries {
-            entries.insert("client".to_owned(), SubscribeRequestFilterEntry {});
+            entries.insert(
+                "client".to_owned(),
+                SubscribeRequestFilterEntry {
+                    include_update_parent: None,
+                },
+            );
         }
 
         let mut blocks: BlocksFilterMap = HashMap::new();
@@ -608,6 +613,7 @@ impl ActionSubscribe {
                 accounts_data_slice,
                 ping,
                 from_slot: self.from_slot,
+                block_footer: HashMap::new(),
             },
             self.stats,
             self.verify_encoding,

@@ -238,6 +238,7 @@ mod tests {
 
     fn slot_message(slot: Slot, status: SlotStatus) -> ParsedMessage {
         ParsedMessage::Slot(Arc::new(MessageSlot::Prost {
+            bank_id: None,
             slot,
             parent: None,
             status,

@@ -383,6 +383,7 @@ fn convert_prost_to_raw(msg: &SubscribeUpdate) -> anyhow::Result<Option<Vec<u8>>
             parent,
             status,
             dead_error,
+            ..
         })) => {
             let msg = ProtobufMessage::Slot {
                 slot: *slot,
@@ -405,6 +406,7 @@ fn convert_prost_to_raw(msg: &SubscribeUpdate) -> anyhow::Result<Option<Vec<u8>>
         Some(UpdateOneof::Transaction(SubscribeUpdateTransaction {
             transaction: Some(tx),
             slot,
+            ..
         })) => {
             let tx_with_meta = match convert_from::create_tx_with_meta(tx.clone())
                 .map_err(|error| anyhow::anyhow!(error))?

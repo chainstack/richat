@@ -787,6 +787,7 @@ impl FilteredUpdate<'_> {
                     parent,
                     status,
                     dead_error,
+                    bank_id,
                     created_at,
                     ..
                 } => SubscribeUpdateMessageProst {
@@ -796,6 +797,7 @@ impl FilteredUpdate<'_> {
                         parent: *parent,
                         status: *status as i32,
                         dead_error: dead_error.clone(),
+                        bank_id: *bank_id,
                     }),
                     created_at: *created_at,
                 }
@@ -854,6 +856,7 @@ impl FilteredUpdate<'_> {
                     account,
                     slot,
                     is_startup,
+                    bank_id,
                     created_at,
                     ..
                 } => SubscribeUpdateMessageProst {
@@ -868,9 +871,11 @@ impl FilteredUpdate<'_> {
                             data: data_slices.get_slice(&account.data).into_owned(),
                             write_version: account.write_version,
                             txn_signature: account.txn_signature.clone(),
+                            txn_index: account.txn_index,
                         }),
                         slot: *slot,
                         is_startup: *is_startup,
+                        bank_id: *bank_id,
                     }),
                     created_at: *created_at,
                 }
@@ -893,6 +898,7 @@ impl FilteredUpdate<'_> {
                 MessageTransaction::Prost {
                     transaction,
                     slot,
+                    bank_id,
                     created_at,
                     ..
                 } => SubscribeUpdateMessageProst {
@@ -900,6 +906,7 @@ impl FilteredUpdate<'_> {
                     update: UpdateOneof::Transaction(SubscribeUpdateTransaction {
                         transaction: Some(transaction.clone()),
                         slot: *slot,
+                        bank_id: *bank_id,
                     }),
                     created_at: *created_at,
                 }
@@ -931,11 +938,13 @@ impl FilteredUpdate<'_> {
                     error,
                     transaction,
                     slot,
+                    bank_id,
                     created_at,
                     ..
                 } => SubscribeUpdateMessageProst {
                     filters: &self.filters,
                     update: UpdateOneof::TransactionStatus(SubscribeUpdateTransactionStatus {
+                        bank_id: *bank_id,
                         slot: *slot,
                         signature: message.signature_ref().to_vec(),
                         is_vote: transaction.is_vote,
@@ -1097,6 +1106,7 @@ impl FilteredUpdate<'_> {
                             rewards: block_meta.rewards.clone(),
                             block_time: block_meta.block_time,
                             block_height: block_meta.block_height,
+                            bank_id: block_meta.bank_id,
                             parent_slot: block_meta.parent_slot,
                             parent_blockhash: block_meta.parent_blockhash.clone(),
                             executed_transaction_count: block_meta.executed_transaction_count,
@@ -1124,6 +1134,7 @@ impl FilteredUpdate<'_> {
                                             data: data_slices.get_slice(&account.data).into_owned(),
                                             write_version: account.write_version,
                                             txn_signature: account.txn_signature.clone(),
+                                            txn_index: account.txn_index,
                                         }
                                     }
                                 })

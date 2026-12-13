@@ -83,7 +83,9 @@ impl ProtobufMessage<'_> {
             filters: Vec::new(),
             update_oneof: Some(match self {
                 Self::Account { slot, account } => UpdateOneof::Account(SubscribeUpdateAccount {
+                    bank_id: None,
                     account: Some(SubscribeUpdateAccountInfo {
+                        txn_index: None,
                         pubkey: account.pubkey.to_vec(),
                         lamports: account.lamports,
                         owner: account.owner.to_vec(),
@@ -104,6 +106,7 @@ impl ProtobufMessage<'_> {
                     parent,
                     status,
                 } => UpdateOneof::Slot(SubscribeUpdateSlot {
+                    bank_id: None,
                     slot: *slot,
                     parent: *parent,
                     status: match status {
@@ -123,6 +126,7 @@ impl ProtobufMessage<'_> {
                 }),
                 Self::Transaction { slot, transaction } => {
                     UpdateOneof::Transaction(SubscribeUpdateTransaction {
+                        bank_id: 0,
                         transaction: Some(SubscribeUpdateTransactionInfo {
                             signature: transaction.signature.as_ref().to_vec(),
                             is_vote: transaction.is_vote,
@@ -138,6 +142,7 @@ impl ProtobufMessage<'_> {
                     })
                 }
                 Self::BlockMeta { blockinfo } => UpdateOneof::BlockMeta(SubscribeUpdateBlockMeta {
+                    bank_id: 0,
                     slot: blockinfo.slot,
                     blockhash: blockinfo.blockhash.to_string(),
                     rewards: Some(convert_to::create_rewards_obj(
@@ -152,6 +157,7 @@ impl ProtobufMessage<'_> {
                     entries_count: blockinfo.entry_count,
                 }),
                 Self::Entry { entry } => UpdateOneof::Entry(SubscribeUpdateEntry {
+                    bank_id: 0,
                     slot: entry.slot,
                     index: entry.index as u64,
                     num_hashes: entry.num_hashes,

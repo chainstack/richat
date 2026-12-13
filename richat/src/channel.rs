@@ -1475,6 +1475,7 @@ mod tests {
     fn dedup_key_treats_a_malformed_signature_as_absent() {
         fn account(txn_signature: Option<Vec<u8>>) -> MessageAccount {
             MessageAccount::Prost {
+                bank_id: None,
                 pubkey: Pubkey::new_from_array([7; 32]),
                 owner: Pubkey::new_from_array([8; 32]),
                 account: SubscribeUpdateAccountInfo {
@@ -1517,6 +1518,7 @@ mod tests {
 
     fn slot_message(slot: u64) -> ParsedMessage {
         ParsedMessage::Slot(Arc::new(MessageSlot::Prost {
+            bank_id: None,
             slot,
             parent: None,
             status: SlotStatus::SlotProcessed,
@@ -1743,6 +1745,7 @@ mod tests {
 
     fn account_at(slot: u64, write_version: u64) -> Message {
         Message::Account(MessageAccount::Prost {
+            bank_id: None,
             pubkey: Pubkey::new_from_array([7; 32]),
             owner: Pubkey::new_from_array([8; 32]),
             account: SubscribeUpdateAccountInfo {
@@ -1850,6 +1853,7 @@ mod tests {
             true,
             "other",
             Message::Slot(MessageSlot::Prost {
+                bank_id: None,
                 slot: evicted,
                 parent: None,
                 status: SlotStatus::SlotFinalized,
@@ -1891,6 +1895,7 @@ mod tests {
                 true,
                 "test",
                 Message::Slot(MessageSlot::Prost {
+                    bank_id: None,
                     slot,
                     parent: None,
                     status: SlotStatus::SlotFinalized,
@@ -1946,6 +1951,7 @@ mod tests {
                 true,
                 "test",
                 Message::Transaction(MessageTransaction::Prost {
+                    bank_id: 0,
                     error: None,
                     account_keys: Default::default(),
                     transaction: SubscribeUpdateTransactionInfo {

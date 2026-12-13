@@ -84,7 +84,9 @@ pub mod fixtures {
 
         pub fn to_prost(&self) -> SubscribeUpdateAccount {
             SubscribeUpdateAccount {
+                bank_id: None,
                 account: Some(SubscribeUpdateAccountInfo {
+                    txn_index: None,
                     pubkey: self.pubkey.as_ref().to_vec(),
                     lamports: self.lamports,
                     owner: self.owner.as_ref().to_vec(),
@@ -196,6 +198,7 @@ pub mod fixtures {
 
         pub fn to_prost(&self) -> SubscribeUpdateBlockMeta {
             SubscribeUpdateBlockMeta {
+                bank_id: 0,
                 slot: self.slot,
                 blockhash: self.block.blockhash.clone(),
                 rewards: Some(convert_to::create_rewards_obj(
@@ -263,6 +266,7 @@ pub mod fixtures {
 
         pub fn to_prost(&self) -> SubscribeUpdateEntry {
             SubscribeUpdateEntry {
+                bank_id: 0,
                 slot: self.slot,
                 index: self.index as u64,
                 num_hashes: self.num_hashes,
@@ -319,6 +323,7 @@ pub mod fixtures {
 
         pub fn to_prost(&self) -> SubscribeUpdateSlot {
             SubscribeUpdateSlot {
+                bank_id: None,
                 slot: self.slot,
                 parent: self.parent,
                 status: match &self.status {
@@ -390,6 +395,7 @@ pub mod fixtures {
 
         pub fn to_prost(&self) -> SubscribeUpdateTransaction {
             SubscribeUpdateTransaction {
+                bank_id: 0,
                 transaction: Some(SubscribeUpdateTransactionInfo {
                     signature: self.signature.as_ref().to_vec(),
                     is_vote: self.is_vote,

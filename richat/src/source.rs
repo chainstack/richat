@@ -369,6 +369,21 @@ impl Subscription {
                     Some(Ok(data)) => match Message::parse(data.into(), parser) {
                         Ok(message) => Ok((name, message)),
                         Err(MessageParseError::InvalidUpdateMessage("Ping")) => continue,
+                        // Not requested by `create_dragons_mouth_filter`, so
+                        // unreachable today. If a filter ever asks for them,
+                        // drop the update and count it rather than tearing the
+                        // whole source down over an update type we do not use.
+                        Err(MessageParseError::InvalidUpdateMessage(
+                            kind @ ("BlockFooter" | "EntryUpdateParent"),
+                        )) => {
+                            counter!(
+                                metrics::SOURCE_MESSAGES_SKIPPED_TOTAL,
+                                "source" => name,
+                                "kind" => kind
+                            )
+                            .increment(1);
+                            continue;
+                        }
                         Err(error) => Err(error.into()),
                     },
                     Some(Err(error)) => {
@@ -424,6 +439,7 @@ impl Subscription {
             accounts_data_slice: vec![],
             ping: None,
             from_slot,
+            block_footer: HashMap::new(),
         }
     }
 }

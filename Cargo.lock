@@ -7018,9 +7018,8 @@ dependencies = [
 
 [[package]]
 name = "yellowstone-grpc-proto"
-version = "12.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5c845c3eaa82bf075d1e553826e629eda16a74e9fdbe886ec07bd7434d132af"
+version = "15.0.0"
+source = "git+https://github.com/rpcpool/yellowstone-grpc?tag=v18.0.0%2Bsolana.4.5.0#d5290797c2f9bba070de12b27d9c6c38762f3690"
 dependencies = [
  "anyhow",
  "prost 0.14.3",

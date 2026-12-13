@@ -360,7 +360,9 @@ pub fn create_reward(reward: proto::Reward) -> CreateResult<Reward> {
             proto::RewardType::Voting => Some(RewardType::Voting),
             // No equivalent in solana-reward-info; represented as absent rather
             // than failing the whole block.
-            proto::RewardType::DeactivatedStake => None,
+            proto::RewardType::DeactivatedStake
+            | proto::RewardType::VatDebit
+            | proto::RewardType::BlockRevenueSharing => None,
         },
         commission: if reward.commission.is_empty() {
             None
