@@ -740,6 +740,7 @@ mod tests {
         let slot = DeshredUpdate::Slot(SubscribeUpdateSlot {
             slot: 42,
             parent: None,
+            bank_id: None,
             status: 0,
             dead_error: None,
         });
@@ -899,6 +900,7 @@ mod tests {
         DeshredUpdate::Slot(SubscribeUpdateSlot {
             slot: 42,
             parent: None,
+            bank_id: None,
             status,
             dead_error: None,
         })

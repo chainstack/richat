@@ -576,6 +576,7 @@ impl From<ConfigFilter> for SubscribeRequest {
             commitment: value.commitment.map(|c| c.into()),
             ping: None,
             from_slot: None,
+            block_footer: HashMap::new(),
         }
     }
 }

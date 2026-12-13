@@ -8,8 +8,8 @@ use {
         convert_from,
         geyser::{
             SlotStatus, SubscribeUpdate, SubscribeUpdateAccountInfo, SubscribeUpdateBlock,
-            SubscribeUpdateBlockMeta, SubscribeUpdateEntry, SubscribeUpdateTransactionInfo,
-            subscribe_update::UpdateOneof,
+            SubscribeUpdateBlockFooter, SubscribeUpdateBlockMeta, SubscribeUpdateEntry,
+            SubscribeUpdateTransactionInfo, subscribe_update::UpdateOneof,
         },
     },
     serde_json::{Value, json},
@@ -50,6 +50,11 @@ pub async fn handle_stream(
     let pb_blocks_mt = create_progress_bar(&pb_multi, ProgressBarTpl::Msg("blocks meta"))?;
     let mut pb_blocks_c = 0;
     let pb_blocks = create_progress_bar(&pb_multi, ProgressBarTpl::Msg("blocks"))?;
+    let mut pb_blocks_ft_c = 0;
+    let pb_blocks_ft = create_progress_bar(&pb_multi, ProgressBarTpl::Msg("blocks footer"))?;
+    let mut pb_entries_up_c = 0;
+    let pb_entries_up =
+        create_progress_bar(&pb_multi, ProgressBarTpl::Msg("entries update parent"))?;
     let mut pb_pp_c = 0;
     let pb_pp = create_progress_bar(&pb_multi, ProgressBarTpl::Msg("ping/pong"))?;
     let mut pb_total_c = 0;
@@ -103,6 +108,8 @@ pub async fn handle_stream(
                 Some(UpdateOneof::Entry(_)) => (&mut pb_entries_c, &pb_entries),
                 Some(UpdateOneof::BlockMeta(_)) => (&mut pb_blocks_mt_c, &pb_blocks_mt),
                 Some(UpdateOneof::Block(_)) => (&mut pb_blocks_c, &pb_blocks),
+                Some(UpdateOneof::BlockFooter(_)) => (&mut pb_blocks_ft_c, &pb_blocks_ft),
+                Some(UpdateOneof::EntryUpdateParent(_)) => (&mut pb_entries_up_c, &pb_entries_up),
                 Some(UpdateOneof::Ping(_)) => (&mut pb_pp_c, &pb_pp),
                 Some(UpdateOneof::Pong(_)) => (&mut pb_pp_c, &pb_pp),
                 None => {
@@ -189,6 +196,27 @@ pub async fn handle_stream(
             Some(UpdateOneof::Block(msg)) => {
                 print_update("block", created_at, &filters, create_pretty_block(msg)?);
             }
+            Some(UpdateOneof::BlockFooter(msg)) => {
+                print_update(
+                    "blockfooter",
+                    created_at,
+                    &filters,
+                    create_pretty_blockfooter(msg)?,
+                );
+            }
+            Some(UpdateOneof::EntryUpdateParent(msg)) => {
+                print_update(
+                    "entryupdateparent",
+                    created_at,
+                    &filters,
+                    json!({
+                        "slot": msg.slot,
+                        "clearedBankId": msg.cleared_bank_id,
+                        "parentSlot": msg.parent_slot,
+                        "parentBlockId": hash_to_string(&msg.parent_block_id)?,
+                    }),
+                );
+            }
             Some(UpdateOneof::Ping(_)) => {}
             Some(UpdateOneof::Pong(_)) => {}
             None => {
@@ -234,6 +262,26 @@ fn format_thousands(value: u64) -> String {
         .collect::<Result<Vec<&str>, _>>()
         .expect("invalid number")
         .join(",")
+}
+
+fn hash_to_string(bytes: &[u8]) -> anyhow::Result<String> {
+    Ok(
+        Hash::new_from_array(<[u8; 32]>::try_from(bytes).context("invalid hash length")?)
+            .to_string(),
+    )
+}
+
+fn create_pretty_blockfooter(footer: SubscribeUpdateBlockFooter) -> anyhow::Result<Value> {
+    Ok(json!({
+        "slot": footer.slot,
+        "bankId": footer.bank_id,
+        "bankHash": hash_to_string(&footer.bank_hash)?,
+        "blockProducerTimeNanos": footer.block_producer_time_nanos,
+        "blockUserAgent": String::from_utf8_lossy(&footer.block_user_agent),
+        "blockFinalCert": footer.block_final_cert.is_some(),
+        "skipRewardCert": footer.skip_reward_cert.is_some(),
+        "notarRewardCert": footer.notar_reward_cert.is_some(),
+    }))
 }
 
 fn create_pretty_account(account: SubscribeUpdateAccountInfo) -> anyhow::Result<Value> {

@@ -358,6 +358,7 @@ impl MessageParserProst {
                     status: SlotStatus::try_from(message.status)
                         .map_err(|_| MessageParseError::InvalidEnumValue(message.status))?,
                     dead_error: message.dead_error,
+                    bank_id: message.bank_id,
                     created_at,
                     size: encoded_len,
                 }),
@@ -379,6 +380,7 @@ impl MessageParserProst {
                         account,
                         slot: message.slot,
                         is_startup: message.is_startup,
+                        bank_id: message.bank_id,
                         created_at,
                         size: PUBKEY_BYTES + PUBKEY_BYTES + encoded_len + 20,
                     })
@@ -401,12 +403,19 @@ impl MessageParserProst {
                         account_keys,
                         transaction,
                         slot: message.slot,
+                        bank_id: message.bank_id,
                         created_at,
                         size: encoded_len + SIGNATURE_BYTES + account_keys_capacity * PUBKEY_BYTES,
                     })
                 }
                 UpdateOneof::TransactionStatus(_) => {
                     return Err(MessageParseError::InvalidUpdateMessage("TransactionStatus"));
+                }
+                UpdateOneof::BlockFooter(_) => {
+                    return Err(MessageParseError::InvalidUpdateMessage("BlockFooter"));
+                }
+                UpdateOneof::EntryUpdateParent(_) => {
+                    return Err(MessageParseError::InvalidUpdateMessage("EntryUpdateParent"));
                 }
                 UpdateOneof::Entry(entry) => Message::Entry(MessageEntry::Prost {
                     entry,
@@ -445,6 +454,7 @@ impl MessageParserProst {
                                 account,
                                 slot: message.slot,
                                 is_startup: false,
+                                bank_id: Some(message.bank_id),
                                 created_at,
                                 size: PUBKEY_BYTES + PUBKEY_BYTES + encoded_len + 32,
                             }))
@@ -469,6 +479,7 @@ impl MessageParserProst {
                                 account_keys,
                                 transaction,
                                 slot: message.slot,
+                                bank_id: message.bank_id,
                                 created_at,
                                 size: encoded_len
                                     + SIGNATURE_BYTES
@@ -496,6 +507,7 @@ impl MessageParserProst {
                         rewards: message.rewards,
                         block_time: message.block_time,
                         block_height: message.block_height,
+                        bank_id: message.bank_id,
                         parent_slot: message.parent_slot,
                         parent_blockhash: message.parent_blockhash,
                         executed_transaction_count: message.executed_transaction_count,
@@ -547,6 +559,7 @@ pub enum MessageSlot {
         parent: Option<Slot>,
         status: SlotStatus,
         dead_error: Option<String>,
+        bank_id: Option<u64>,
         created_at: Timestamp,
         size: usize,
     },
@@ -633,6 +646,7 @@ pub enum MessageAccount {
         account: SubscribeUpdateAccountInfo,
         slot: Slot,
         is_startup: bool,
+        bank_id: Option<u64>,
         created_at: Timestamp,
         size: usize,
     },
@@ -857,6 +871,7 @@ pub enum MessageTransaction {
         account_keys: HashSet<Pubkey>,
         transaction: SubscribeUpdateTransactionInfo,
         slot: Slot,
+        bank_id: u64,
         created_at: Timestamp,
         size: usize,
     },
