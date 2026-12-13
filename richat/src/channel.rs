@@ -239,6 +239,7 @@ pub struct Messages {
     shared_finalized: Option<Arc<SharedChannel>>,
     max_messages: usize,
     max_bytes: usize,
+    max_unfinalized_bytes: usize,
     parser: MessageParserEncoding,
     storage: Option<Storage>,
     storage_max_slots: usize,
@@ -254,6 +255,7 @@ impl Messages {
         pubsub: bool,
         shutdown: CancellationToken,
     ) -> anyhow::Result<(Self, SpawnedThreads)> {
+        let max_unfinalized_bytes = config.max_unfinalized_bytes();
         let storage_max_slots = config
             .storage
             .as_ref()
@@ -281,6 +283,7 @@ impl Messages {
                 .then(|| Arc::new(SharedChannel::new(max_messages, richat))),
             max_messages,
             max_bytes: config.max_bytes,
+            max_unfinalized_bytes,
             parser,
             storage,
             storage_max_slots,
@@ -349,6 +352,9 @@ impl Messages {
         let global_replay_from_slot = GlobalReplayFromSlot::new(replay_from_slot, sources_total);
         let sender = Sender {
             slots: BTreeMap::new(),
+            slots_bytes: 0,
+            max_unfinalized_bytes: self.max_unfinalized_bytes,
+            slot_evicted: 0,
             dedup: BTreeMap::new(),
             processed: SenderShared::new(&self.shared_processed, self.max_messages, self.max_bytes),
             confirmed: self
@@ -511,6 +517,14 @@ impl Subscribe for Messages {
 #[derive(Debug)]
 pub struct Sender {
     slots: BTreeMap<Slot, SlotInfo>,
+    /// Size of the messages held across every entry of `slots`.
+    slots_bytes: usize,
+    max_unfinalized_bytes: usize,
+    /// Highest slot dropped to stay under `max_unfinalized_bytes`. A dropped slot
+    /// is finished with, exactly as a finalized one is, and must not come back:
+    /// re-entering would start it over with an empty message set and a second
+    /// storage index, so what it had already collected would be lost twice over.
+    slot_evicted: Slot,
     dedup: BTreeMap<Slot, DedupInfo>,
     processed: SenderShared,
     confirmed: Option<SenderShared>,
@@ -530,7 +544,27 @@ impl Sender {
         let slot = message.slot();
 
         // early return, probably nothing can be received after finalized slot status?
+        //
+        // The watermark only ever rises, and it rises to whatever slot a source
+        // calls finalized. A single message naming a slot far in the future
+        // therefore sends every later message through this return and no data
+        // reaches any client, while the process stays up and connected. Counting
+        // the drops makes that visible without guessing at what a plausible slot
+        // is: in normal operation this barely moves, and under that failure it
+        // runs at the full inbound rate while CHANNEL_EVENTS_RECEIVED flatlines.
         if slot <= self.slot_finalized {
+            counter!(metrics::CHANNEL_SLOT_BEHIND_FINALIZED_TOTAL, "source" => source_name)
+                .increment(1);
+            return;
+        }
+
+        // A slot dropped under memory pressure is finished with on the same terms,
+        // and gets its own counter because the two say different things: this one
+        // only moves while the cap is biting, and it measures how much late data a
+        // drop actually cost.
+        if slot <= self.slot_evicted {
+            counter!(metrics::CHANNEL_SLOT_BEHIND_EVICTED_TOTAL, "source" => source_name)
+                .increment(1);
             return;
         }
 
@@ -676,7 +710,9 @@ impl Sender {
                 SlotInfo::new(slot, self.index)
             });
             let slot_index_head = slot_info.index;
+            let bytes_before = slot_info.bytes;
             let block_message = slot_info.get_block_message(&message);
+            self.slots_bytes = self.slots_bytes + slot_info.bytes - bytes_before;
 
             for message in [Some(message), block_message].into_iter().flatten() {
                 if let Some(messages) = &mut replay.messages
@@ -736,10 +772,11 @@ impl Sender {
                     if msg.status() == SlotStatus::SlotFinalized {
                         clean_after_finalized = true;
                         self.slot_finalized = slot;
-                        self.global_replay_from_slot.store(slot + 1);
+                        self.global_replay_from_slot.store(slot.saturating_add(1));
                         if let Some(shared) = self.finalized.as_mut()
                             && let Some(mut slot_info) = self.slots.remove(&slot)
                         {
+                            self.slots_bytes -= slot_info.bytes;
                             for message in slot_info.get_messages_owned() {
                                 shared.push(slot, message, None);
                             }
@@ -756,19 +793,26 @@ impl Sender {
 
                 // push to storage
                 let mut replay_index = None;
-                if let Some(storage) = &self.storage
-                    && !matches!(&message, ParsedMessage::Block(_))
-                {
-                    storage.push_message(
-                        slot_init,
-                        slot,
-                        slot_index_head,
-                        self.index,
-                        message.clone(),
-                    );
-                    slot_init = false;
+                if let Some(storage) = &self.storage {
+                    // Every ring entry carries the current index; only a stored
+                    // message advances it. A Block is never written to storage, but
+                    // it still takes a position in the ring between two messages
+                    // that are, so it gets the index the next stored message will
+                    // take. That keeps the index non-decreasing along the ring,
+                    // which is what lets a reader stitching storage to memory binary
+                    // search it.
                     replay_index = Some(self.index);
-                    self.index += 1;
+                    if !matches!(&message, ParsedMessage::Block(_)) {
+                        storage.push_message(
+                            slot_init,
+                            slot,
+                            slot_index_head,
+                            self.index,
+                            message.clone(),
+                        );
+                        slot_init = false;
+                        self.index += 1;
+                    }
                 }
 
                 // push to processed
@@ -780,7 +824,9 @@ impl Sender {
             loop {
                 match self.slots.keys().next().copied() {
                     Some(slot_min) if slot_min <= self.slot_finalized => {
-                        self.slots.remove(&slot_min);
+                        if let Some(slot_info) = self.slots.remove(&slot_min) {
+                            self.slots_bytes -= slot_info.bytes;
+                        }
                     }
                     _ => break,
                 }
@@ -811,6 +857,37 @@ impl Sender {
             gauge!(metrics::CHANNEL_STORAGE_SLOTS_TOTAL).set(replay_lock.len() as f64);
             update_storage_slot_metrics(&replay_lock);
         }
+        // The bookkeeping above is freed only when a slot is finalized. If finality
+        // stops reaching this channel -- the chain stalls, or every source stops
+        // sending the status -- nothing frees it and the process grows until it is
+        // killed, which is the worst moment to lose an aggregator. Past the cap,
+        // drop the oldest slot instead and raise the watermark past it, so the rest
+        // of this type treats it exactly as it treats a finalized slot. Dropping it
+        // costs its Block, which is never assembled, and its place in the finalized
+        // channel, which it never reaches; raising the watermark is what keeps that
+        // cost to the slot itself rather than letting it start over empty.
+        while self.slots_bytes > self.max_unfinalized_bytes {
+            let Some((slot_min, slot_info)) = self.slots.pop_first() else {
+                break;
+            };
+            self.slots_bytes -= slot_info.bytes;
+            self.slot_evicted = self.slot_evicted.max(slot_min);
+            counter!(metrics::CHANNEL_UNFINALIZED_EVICTED_TOTAL).increment(1);
+        }
+        // A slot can hold a dedup table and no messages, when every account it has
+        // seen so far is still waiting on the transaction that names it. Nothing
+        // above reaches those, so drain by watermark rather than by what was popped.
+        loop {
+            match self.dedup.keys().next().copied() {
+                Some(slot_min) if slot_min <= self.slot_evicted => {
+                    self.dedup.remove(&slot_min);
+                }
+                _ => break,
+            }
+        }
+        gauge!(metrics::CHANNEL_UNFINALIZED_SLOTS_TOTAL).set(self.slots.len() as f64);
+        gauge!(metrics::CHANNEL_UNFINALIZED_BYTES_TOTAL).set(self.slots_bytes as f64);
+
         update_memory_slot_metrics(&self.processed.shared.slots_lock());
 
         if let Some(mut wakers) = self.processed.shared.wakers_lock() {
@@ -1063,51 +1140,35 @@ impl SharedChannel {
     }
 
     pub fn get_head_by_replay_index(&self, replay_index: u64) -> Option<u64> {
-        // trying to find head
         let tail = self.tail.load(Ordering::Relaxed);
-        let mut head = tail - self.mask;
-        let mut size = tail - head + 1;
-        while size > 1 {
-            let half = size / 2;
-            let mid = head + half;
-
-            let idx = self.get_idx(mid);
-            let item = self.buffer_idx(idx);
-            if item.pos != mid || item.replay_index == u64::MAX {
-                head = mid;
-            }
-
-            size -= half;
-        }
-
-        // verify head
-        let idx = self.get_idx(head);
-        let item = self.buffer_idx(idx);
-        if item.pos != head || item.replay_index == u64::MAX {
+        // The eviction frontier is stored on every push, so read it rather than
+        // probing for it. A probe cannot tell an evicted entry from one that was
+        // never written, and before the ring has wrapped once every entry below
+        // the frontier is the second kind.
+        let head = self.head.load(Ordering::Relaxed);
+        if head > tail {
             return None;
         }
-        drop(item);
 
-        // trying to find position for replay_index
-        let mut size = tail - head + 1;
-        while size > 1 {
-            let half = size / 2;
-            let mid = head + half;
-
-            let idx = self.get_idx(mid);
-            let item = self.buffer_idx(idx);
-            head = match item.replay_index.cmp(&replay_index) {
-                std::cmp::Ordering::Equal => return Some(item.pos),
-                std::cmp::Ordering::Less => mid,
-                std::cmp::Ordering::Greater => head,
-            };
-
-            size -= half;
+        // `replay_index` never decreases from `head` to `tail`, so this is a
+        // plain lower bound: the first position that is not behind the target.
+        let (mut lo, mut hi) = (head, tail);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let item = self.buffer_idx(self.get_idx(mid));
+            if item.pos != mid {
+                // Overwritten while we searched; what was asked for is gone.
+                return None;
+            }
+            if item.replay_index < replay_index {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
         }
 
-        let idx = self.get_idx(head);
-        let item = self.buffer_idx(idx);
-        (item.replay_index == replay_index).then_some(item.pos)
+        let item = self.buffer_idx(self.get_idx(lo));
+        (item.pos == lo && item.replay_index == replay_index).then_some(lo)
     }
 
     #[inline]
@@ -1181,6 +1242,9 @@ struct SlotInfo {
     failed: bool,
     landed: bool,
     messages: Vec<Option<ParsedMessage>>,
+    /// Size of the messages currently held in `messages`, kept so the owner can
+    /// bound the bookkeeping it holds for slots that are not finalized yet.
+    bytes: usize,
     accounts_dedup: HashMap<Pubkey, (u64, usize), RandomState>,
     transactions_count: usize,
     entries_count: usize,
@@ -1224,6 +1288,7 @@ impl SlotInfo {
             failed: false,
             landed: false,
             messages: Vec::with_capacity(16_384),
+            bytes: 0,
             accounts_dedup: HashMap::default(),
             transactions_count: 0,
             entries_count: 0,
@@ -1274,13 +1339,16 @@ impl SlotInfo {
             ParsedMessage::Account(message) => {
                 let idx_new = self.messages.len();
                 let item = ParsedMessage::Account(Arc::clone(message));
+                self.bytes += item.size();
                 self.messages.push(Some(item));
 
                 let pubkey = message.pubkey();
                 let write_version = message.write_version();
                 if let Some(entry) = self.accounts_dedup.get_mut(pubkey) {
                     if entry.0 < write_version {
-                        self.messages[entry.1] = None;
+                        if let Some(superseded) = self.messages[entry.1].take() {
+                            self.bytes -= superseded.size();
+                        }
                         *entry = (write_version, idx_new);
                     }
                 } else {
@@ -1291,16 +1359,19 @@ impl SlotInfo {
             ParsedMessage::Slot(_message) => {}
             ParsedMessage::Transaction(message) => {
                 let item = ParsedMessage::Transaction(Arc::clone(message));
+                self.bytes += item.size();
                 self.messages.push(Some(item));
                 self.transactions_count += 1;
             }
             ParsedMessage::Entry(message) => {
                 let item = ParsedMessage::Entry(Arc::clone(message));
+                self.bytes += item.size();
                 self.messages.push(Some(item));
                 self.entries_count += 1
             }
             ParsedMessage::BlockMeta(message) => {
                 let item = ParsedMessage::BlockMeta(Arc::clone(message));
+                self.bytes += item.size();
                 self.messages.push(Some(item));
                 self.block_meta = Some(Arc::clone(message));
             }
@@ -1463,6 +1534,92 @@ mod tests {
         }
     }
 
+    // Brute-force reference for `get_head_by_replay_index`: the first readable
+    // position carrying the target index, found by looking at every one.
+    fn scan_for_replay_index(shared: &SharedChannel, target: u64) -> Option<u64> {
+        let tail = shared.tail.load(Ordering::Relaxed);
+        let head = shared.head.load(Ordering::Relaxed);
+        if head > tail {
+            return None;
+        }
+        (head..=tail).find(|pos| {
+            let item = shared.buffer_idx(shared.get_idx(*pos));
+            item.pos == *pos && item.replay_index == target
+        })
+    }
+
+    // Pushes `count` messages, giving every `block_every`-th one the index the
+    // next stored message will take, the way a Block message is indexed.
+    fn fill_with_replay_indexes(
+        sender: &mut SenderShared,
+        count: u64,
+        block_every: u64,
+    ) -> Vec<u64> {
+        let mut index = 0;
+        let mut pushed = vec![];
+        for i in 0..count {
+            let is_block = block_every > 0 && i % block_every == block_every - 1;
+            sender.push(i, slot_message(i), Some(index));
+            pushed.push(index);
+            if !is_block {
+                index += 1;
+            }
+        }
+        pushed
+    }
+
+    // Every target that is in the ring must be found, and every target that is
+    // not must be reported absent -- checked against a linear scan rather than
+    // against hand-written expectations, so the test cannot agree with the
+    // search by sharing its reasoning.
+    #[test]
+    fn replay_index_lookup_agrees_with_a_linear_scan() {
+        const BIG: usize = 16;
+        // A partially filled ring, a wrapped ring, and a wrapped ring whose
+        // newest message is a Block, which is the case that used to make the
+        // search read "no storage index" as "the largest index".
+        for (count, block_every) in [(5, 0), (5, 3), (40, 5), (40, 4), (41, 4), (64, 2)] {
+            let shared = Arc::new(SharedChannel::new(BIG, false));
+            let mut sender = SenderShared::new(&shared, BIG, usize::MAX);
+            let pushed = fill_with_replay_indexes(&mut sender, count, block_every);
+            let highest = pushed.iter().copied().max().unwrap_or(0);
+
+            for target in 0..=highest + 2 {
+                assert_eq!(
+                    shared.get_head_by_replay_index(target),
+                    scan_for_replay_index(&shared, target),
+                    "count={count} block_every={block_every} target={target}"
+                );
+            }
+        }
+    }
+
+    // The search used to rebuild the eviction frontier by probing for an entry
+    // that looked written. Before the ring has wrapped once, no probe can find
+    // one, so every lookup failed for the whole first pass through the ring --
+    // about forty seconds of mainnet on the production ring size. A reader
+    // stitching storage to memory in that window got nothing back.
+    #[test]
+    fn a_replay_index_is_found_before_the_ring_has_wrapped() {
+        const BIG: usize = 16;
+        let shared = Arc::new(SharedChannel::new(BIG, false));
+        let mut sender = SenderShared::new(&shared, BIG, usize::MAX);
+
+        assert_eq!(
+            shared.get_head_by_replay_index(0),
+            None,
+            "nothing pushed yet"
+        );
+
+        fill_with_replay_indexes(&mut sender, 3, 0);
+        for target in 0..3 {
+            assert!(
+                shared.get_head_by_replay_index(target).is_some(),
+                "target {target} was pushed and must be found before the ring wraps"
+            );
+        }
+    }
+
     #[test]
     fn is_lagged_follows_the_writers_eviction_frontier() {
         let shared = Arc::new(SharedChannel::new(RING, false));
@@ -1541,6 +1698,7 @@ mod tests {
             ConfigChannelInner {
                 max_messages: 16,
                 max_bytes: 64 * 1024,
+                max_unfinalized_bytes: None,
                 storage: None,
             },
             true,
@@ -1553,6 +1711,200 @@ mod tests {
             .to_sender(1)
             .expect("a sender with no storage always builds")
             .0
+    }
+
+    fn sender_with_unfinalized_cap(max_unfinalized_bytes: usize) -> Sender {
+        let (mut messages, _threads) = Messages::new(
+            MessageParserEncoding::Prost,
+            ConfigChannelInner {
+                max_messages: 16,
+                max_bytes: 64 * 1024,
+                max_unfinalized_bytes: None,
+                storage: None,
+            },
+            true,
+            // A finalized channel exists in production, and a slot handed to it
+            // is removed on a different path from the catch-up loop. Both paths
+            // have to give the bytes back.
+            true,
+            false,
+            CancellationToken::new(),
+        )
+        .expect("a channel with no storage always opens");
+        // Set the cap past the config floor, which exists to stop a cap smaller
+        // than one real slot. These tests want exactly that, on messages a few
+        // bytes wide, so they ask the channel directly instead of the config.
+        messages.max_unfinalized_bytes = max_unfinalized_bytes;
+        messages
+            .to_sender(1)
+            .expect("a sender with no storage always builds")
+            .0
+    }
+
+    fn account_at(slot: u64, write_version: u64) -> Message {
+        Message::Account(MessageAccount::Prost {
+            pubkey: Pubkey::new_from_array([7; 32]),
+            owner: Pubkey::new_from_array([8; 32]),
+            account: SubscribeUpdateAccountInfo {
+                pubkey: vec![7; 32],
+                owner: vec![8; 32],
+                write_version,
+                ..Default::default()
+            },
+            slot,
+            is_startup: false,
+            created_at: Default::default(),
+            size: 1,
+        })
+    }
+
+    // Only the newest write of an account is kept; the ones it supersedes are
+    // dropped from the slot. If the running total does not drop with them it
+    // climbs on an account-heavy stream -- which mainnet is -- and the cap starts
+    // evicting slots that a healthy stream is still filling.
+    #[test]
+    fn superseded_account_writes_stop_counting_against_the_cap() {
+        let mut sender = sender_with_unfinalized_cap(2);
+
+        for write_version in 0..8 {
+            sender.push(false, "test", account_at(1, write_version));
+        }
+
+        assert_eq!(
+            sender.slots_bytes, 1,
+            "eight writes of one account retain one message"
+        );
+        assert!(
+            sender.slots.contains_key(&1),
+            "slot 1 holds one message and must not have been evicted"
+        );
+    }
+
+    fn entry_at(slot: u64, index: u64) -> Message {
+        Message::Entry(MessageEntry::Prost {
+            entry: SubscribeUpdateEntry {
+                slot,
+                index,
+                ..Default::default()
+            },
+            created_at: Default::default(),
+            size: 1,
+        })
+    }
+
+    // The per-slot bookkeeping is freed only when a slot is finalized. A chain
+    // that stops finalizing, or sources that stop sending the status, left it
+    // growing at the full inbound rate with nothing to stop it: on production
+    // numbers that is the pod's memory limit inside minutes, during the incident
+    // when the aggregator is least affordable to lose.
+    #[test]
+    fn unfinalized_bookkeeping_stops_growing_at_its_cap() {
+        const CAP: usize = 4;
+        let mut sender = sender_with_unfinalized_cap(CAP);
+
+        for slot in 1..=64 {
+            sender.push(true, "test", entry_at(slot, 0));
+            assert!(
+                sender.slots_bytes <= CAP,
+                "slot {slot}: {} bytes held against a cap of {CAP}",
+                sender.slots_bytes
+            );
+        }
+        assert!(
+            sender.slots.len() <= CAP && sender.dedup.len() <= CAP,
+            "{} slots and {} dedup tables survived 64 unfinalized slots",
+            sender.slots.len(),
+            sender.dedup.len()
+        );
+    }
+
+    // Dropping a slot under memory pressure takes it out of `slots`, which until
+    // the watermark was added was the only thing that happened. Nothing stopped a
+    // later message from putting it back, and a slot that comes back comes back
+    // empty: it assembles a Block out of whatever arrives next, it is handed to
+    // the finalized channel with none of the messages it had collected, and with
+    // storage on it writes a second start index for a slot that already has one.
+    // The watermark is what makes a dropped slot stay dropped, so this walks the
+    // same sequence that used to resurrect one.
+    #[test]
+    fn an_evicted_slot_cannot_come_back() {
+        let mut sender = sender_with_unfinalized_cap(2);
+
+        // Fill past the cap so the early slots are dropped.
+        for slot in 1..=8 {
+            sender.push(true, "test", entry_at(slot, 0));
+        }
+        let evicted = sender.slot_evicted;
+        assert!(evicted > 0, "the cap should have dropped at least one slot");
+        assert!(
+            !sender.slots.contains_key(&evicted),
+            "slot {evicted} was dropped, so it should not be held"
+        );
+
+        // A second source now delivers its copy of the dropped slot, and then that
+        // slot finalizes -- the exact pair that used to rebuild it from nothing.
+        let held_before = sender.slots_bytes;
+        sender.push(true, "other", entry_at(evicted, 0));
+        sender.push(true, "other", entry_at(evicted, 1));
+        sender.push(
+            true,
+            "other",
+            Message::Slot(MessageSlot::Prost {
+                slot: evicted,
+                parent: None,
+                status: SlotStatus::SlotFinalized,
+                dead_error: None,
+                created_at: Default::default(),
+                size: 1,
+            }),
+        );
+
+        assert!(
+            !sender.slots.contains_key(&evicted),
+            "slot {evicted} was dropped and came back"
+        );
+        assert!(
+            !sender.dedup.contains_key(&evicted),
+            "slot {evicted} was dropped and got a fresh dedup table"
+        );
+        assert_eq!(
+            sender.slots_bytes, held_before,
+            "messages for a dropped slot should not be charged against the cap"
+        );
+        assert_eq!(
+            sender.slot_finalized, 0,
+            "a dropped slot should not move the finalized watermark"
+        );
+    }
+
+    // The cap is only as good as the running total behind it. If a byte is added
+    // on push and not taken off on removal, the total drifts up and the cap
+    // starts evicting a healthy stream; drift the other way and it never evicts.
+    #[test]
+    fn finalizing_every_slot_leaves_nothing_behind() {
+        let mut sender = sender_with_unfinalized_cap(usize::MAX);
+
+        for slot in 1..=8 {
+            sender.push(true, "test", entry_at(slot, 0));
+            sender.push(true, "test", entry_at(slot, 1));
+            sender.push(
+                true,
+                "test",
+                Message::Slot(MessageSlot::Prost {
+                    slot,
+                    parent: None,
+                    status: SlotStatus::SlotFinalized,
+                    dead_error: None,
+                    created_at: Default::default(),
+                    size: 1,
+                }),
+            );
+            assert_eq!(
+                sender.slots_bytes, 0,
+                "slot {slot} was finalized, so nothing should still be held for it"
+            );
+        }
+        assert!(sender.slots.is_empty(), "every slot was finalized");
     }
 
     fn entry(index: u64) -> Message {

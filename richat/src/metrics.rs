@@ -24,8 +24,13 @@ pub const BLOCK_MESSAGE_FAILED: &str = "block_message_failed"; // reason
 pub const CHANNEL_EVENTS_RECEIVED: &str = "channel_events_received"; // source, type
 pub const CHANNEL_INVALID_MESSAGE_TOTAL: &str = "channel_invalid_message_total"; // reason
 pub const CHANNEL_SLOT: &str = "channel_slot"; // commitment
+pub const CHANNEL_SLOT_BEHIND_FINALIZED_TOTAL: &str = "channel_slot_behind_finalized_total"; // source
+pub const CHANNEL_SLOT_BEHIND_EVICTED_TOTAL: &str = "channel_slot_behind_evicted_total"; // source
 pub const CHANNEL_MESSAGES_TOTAL: &str = "channel_messages_total";
 pub const CHANNEL_SLOTS_TOTAL: &str = "channel_slots_total";
+pub const CHANNEL_UNFINALIZED_SLOTS_TOTAL: &str = "channel_unfinalized_slots_total";
+pub const CHANNEL_UNFINALIZED_BYTES_TOTAL: &str = "channel_unfinalized_bytes_total";
+pub const CHANNEL_UNFINALIZED_EVICTED_TOTAL: &str = "channel_unfinalized_evicted_total";
 pub const CHANNEL_BYTES_TOTAL: &str = "channel_bytes_total";
 pub const CHANNEL_MEMORY_FIRST_SLOT: &str = "channel_memory_first_slot";
 pub const CHANNEL_MEMORY_LAST_SLOT: &str = "channel_memory_last_slot";
@@ -102,8 +107,28 @@ pub fn setup() -> Result<PrometheusHandle, BuildError> {
         "Messages from a source that a well behaved upstream would not send, by reason"
     );
     describe_gauge!(CHANNEL_SLOT, "Latest slot in channel by commitment");
+    describe_counter!(
+        CHANNEL_SLOT_BEHIND_FINALIZED_TOTAL,
+        "Messages dropped because their slot is at or below the finalized watermark, by source"
+    );
+    describe_counter!(
+        CHANNEL_SLOT_BEHIND_EVICTED_TOTAL,
+        "Messages dropped because their slot was already dropped under memory pressure, by source"
+    );
     describe_gauge!(CHANNEL_MESSAGES_TOTAL, "Total number of messages in channel");
     describe_gauge!(CHANNEL_SLOTS_TOTAL, "Total number of slots in channel");
+    describe_gauge!(
+        CHANNEL_UNFINALIZED_SLOTS_TOTAL,
+        "Slots held for Block assembly and cross-source dedup that are not finalized yet"
+    );
+    describe_gauge!(
+        CHANNEL_UNFINALIZED_BYTES_TOTAL,
+        "Total size of the messages held for slots that are not finalized yet"
+    );
+    describe_counter!(
+        CHANNEL_UNFINALIZED_EVICTED_TOTAL,
+        "Slots dropped because unfinalized bookkeeping reached its byte cap"
+    );
     describe_gauge!(CHANNEL_BYTES_TOTAL, "Total size of all messages in channel");
     describe_gauge!(CHANNEL_MEMORY_FIRST_SLOT, "Oldest slot currently retained in the processed in-memory channel; -1 when empty");
     describe_gauge!(CHANNEL_MEMORY_LAST_SLOT, "Newest slot currently retained in the processed in-memory channel; -1 when empty");
